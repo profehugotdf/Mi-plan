@@ -3173,12 +3173,15 @@ function fechaLocalISO(fechaOrigen) {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
 
+// sesiones de Correr leídas de su base IndexedDB (ver cargarSesionesCorrerDeBase, más abajo)
+const _correrBase = { sesiones: [], estado: 'sin-leer', total: 0 };
+
 function leerSesionesCrudas() {
   function tryParse(key) {
     try { return JSON.parse(localStorage.getItem(key)) || []; } catch (e) { return []; }
   }
   const out = [];
-  tryParse('correr_sesiones').forEach((s) => {
+  fusionarSesionesCorrer(tryParse('correr_sesiones'), _correrBase.sesiones).forEach((s) => {
     if (!s.fecha) return;
     // Correr graba `fecha` al FINALIZAR la sesión, no al empezarla — puede estar corrida si
     // Hugo demoró en llegar a esa pantalla. Si existe `inicioISO` (agregado más adelante en
@@ -4196,9 +4199,10 @@ function diagnosticarDisciplinasVacias() {
     msgs.push((DISC_LABEL[d] || d) + ': ' + (ok ? n + ' sesiones en ' + claves[d] + ' (' + kb + ' KB)' : claves[d] + ' ilegible') +
       (otras.length ? ' · otras claves: ' + otras.join(', ') : ''));
   });
-  el.textContent = msgs.length ? '⚠ Sin sesiones leídas — ' + msgs.join(' | ') : '';
-  el.style.display = msgs.length ? 'block' : 'none';
-  if (msgs.length && window.indexedDB && indexedDB.databases) {
+  msgs.push('Base de Correr: ' + _correrBase.estado + (_correrBase.total ? ' (' + _correrBase.total + ' sesiones)' : ''));
+  el.textContent = msgs.length > 1 ? '⚠ Sin sesiones leídas — ' + msgs.join(' | ') : '';
+  el.style.display = msgs.length > 1 ? 'block' : 'none';
+  if (msgs.length > 1 && window.indexedDB && indexedDB.databases) {
     indexedDB.databases().then((dbs) => {
       const nombres = (dbs || []).map((x) => x.name).filter(Boolean);
       if (nombres.length) el.textContent += ' | Bases IndexedDB de este sitio: ' + nombres.join(', ');
@@ -7465,8 +7469,64 @@ function renderMinimosInterno() {
 document.getElementById('mnPrev').addEventListener('click', () => { if (mnOffset > -52) { mnOffset--; renderMinimos(); } });
 document.getElementById('mnNext').addEventListener('click', () => { if (mnOffset < 0) { mnOffset++; renderMinimos(); } });
 
+
+/* ========================= SESIONES DE CORRER DESDE SU BASE (respaldo) ========================= */
+
+// Correr guarda las sesiones completas en IndexedDB (base `correr_almacen`, mismo origen que esta app)
+// y deja en localStorage, con la clave `correr_sesiones`, un resumen para Mi plan. Si el espacio
+// compartido de localStorage se llena, ese resumen no entra y la clave queda vacía: Correr sigue
+// mostrando todo su historial, pero acá Carrera aparecía en "—" (Hugo, 1-dic: 100+ sesiones en
+// Correr y ninguna en Volumen acumulado). Por eso se lee también directo de la base, solo lectura;
+// la base nunca se crea ni se modifica desde acá.
+
+function fusionarSesionesCorrer(enLocal, enBase) {
+  if (!enBase || !enBase.length) return enLocal;
+  const clave = (x) => x.id || x.fecha;
+  const mapa = new Map();
+  enLocal.forEach((x) => { mapa.set(clave(x), x); });
+  enBase.forEach((x) => { mapa.set(clave(x), x); }); // la de la base es la completa
+  return Array.from(mapa.values());
+}
+
+function cargarSesionesCorrerDeBase() {
+  if (!window.indexedDB) { _correrBase.estado = 'sin-indexeddb'; return; }
+  let rq;
+  try { rq = indexedDB.open('correr_almacen'); } catch (e) { _correrBase.estado = 'error: ' + e.message; return; }
+  rq.onupgradeneeded = (ev) => { try { ev.target.transaction.abort(); } catch (e) {} }; // la base no existe: no crearla
+  rq.onerror = () => { _correrBase.estado = _correrBase.estado === 'sin-leer' ? 'sin base de Correr en este navegador' : _correrBase.estado; };
+  rq.onsuccess = () => {
+    const db = rq.result;
+    try {
+      if (!db.objectStoreNames.contains('datos')) { _correrBase.estado = 'base sin datos'; db.close(); return; }
+      const g = db.transaction('datos', 'readonly').objectStore('datos').get('correr_sesiones');
+      g.onsuccess = () => {
+        try {
+          const lista = g.result ? JSON.parse(g.result) : [];
+          const limite = Date.now() - 30 * 86400000;
+          lista.forEach((x) => { // las muestras (puntos) pesan: solo se conservan las de los últimos 30 días
+            if (x && x.puntos && new Date(x.fecha).getTime() < limite) delete x.puntos;
+          });
+          _correrBase.sesiones = lista.filter((x) => x && x.fecha);
+          _correrBase.total = _correrBase.sesiones.length;
+          _correrBase.estado = 'ok';
+        } catch (e) { _correrBase.estado = 'error al leer: ' + e.message; }
+        db.close();
+        if (_correrBase.total) refrescarTrasLeerCorrer();
+      };
+      g.onerror = () => { _correrBase.estado = 'error al leer la base'; db.close(); };
+    } catch (e) { _correrBase.estado = 'error: ' + e.message; try { db.close(); } catch (e2) {} }
+  };
+}
+
+function refrescarTrasLeerCorrer() {
+  [renderHoy, recalcularCalorias, renderVolumen, renderCalendario, renderMinimos].forEach((f) => {
+    try { if (typeof f === 'function') f(); } catch (e) { console.error(e); }
+  });
+}
+
 /* ========================= INIT ========================= */
 
+cargarSesionesCorrerDeBase(); // respaldo asíncrono: cuando termina, vuelve a dibujar
 importarDesdeRumbo(); // antes de dibujar, así lo que mandó Rumbo ya aparece
 limpiarDuplicadosRumbo(); // si Correr/Kayak/Bici grabaron la misma salida, cuenta la de la app dedicada
 
