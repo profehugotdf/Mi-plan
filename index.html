@@ -4161,6 +4161,49 @@ function renderVolumen() {
 
   nota.textContent = (filas.length > limite ? 'Mostrando los últimos ' + limite + ' de ' + filas.length + ' períodos. ' : '') +
     'Natación no aparece porque todavía no tiene una app que registre sesiones.';
+  diagnosticarDisciplinasVacias();
+}
+
+// Si una disciplina no tiene ninguna sesión leída, muestra qué hay realmente en el almacenamiento
+// para esa app (cantidad de sesiones y tamaño de su clave, otras claves parecidas y bases de
+// IndexedDB), para distinguir "no hay datos" de "están guardados en otro lado". Hugo, 1-dic: la
+// columna Carrera salía vacía en todas las semanas y desde el teléfono no hay forma de mirar.
+function diagnosticarDisciplinasVacias() {
+  let el = document.getElementById('volumenDiag');
+  if (!el) {
+    el = document.createElement('p');
+    el.id = 'volumenDiag';
+    el.className = 'hint';
+    el.style.color = 'var(--warn)';
+    document.getElementById('volumenNota').insertAdjacentElement('afterend', el);
+  }
+  const claves = { carrera: 'correr_sesiones', bici: 'bici_sesiones', kayak: 'kayak_sesiones', fuerza: 'fuerza_sesiones' };
+  const crudas = leerSesionesCrudas();
+  const msgs = [];
+  Object.keys(claves).forEach((d) => {
+    if (crudas.some((x) => x.deporte === d)) return;
+    let n = 0, kb = 0, ok = true;
+    try {
+      const raw = localStorage.getItem(claves[d]);
+      kb = raw ? Math.round(raw.length / 1024) : 0;
+      n = raw ? (JSON.parse(raw) || []).length : 0;
+    } catch (e) { ok = false; }
+    const otras = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.toLowerCase().indexOf(d === 'carrera' ? 'correr' : d) !== -1 && k !== claves[d]) otras.push(k + ' (' + Math.round((localStorage.getItem(k) || '').length / 1024) + ' KB)');
+    }
+    msgs.push((DISC_LABEL[d] || d) + ': ' + (ok ? n + ' sesiones en ' + claves[d] + ' (' + kb + ' KB)' : claves[d] + ' ilegible') +
+      (otras.length ? ' · otras claves: ' + otras.join(', ') : ''));
+  });
+  el.textContent = msgs.length ? '⚠ Sin sesiones leídas — ' + msgs.join(' | ') : '';
+  el.style.display = msgs.length ? 'block' : 'none';
+  if (msgs.length && window.indexedDB && indexedDB.databases) {
+    indexedDB.databases().then((dbs) => {
+      const nombres = (dbs || []).map((x) => x.name).filter(Boolean);
+      if (nombres.length) el.textContent += ' | Bases IndexedDB de este sitio: ' + nombres.join(', ');
+    }).catch(() => {});
+  }
 }
 
 document.querySelectorAll('#periodoVolumenTabs .vistaTab').forEach((vt) => {
