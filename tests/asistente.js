@@ -44,6 +44,8 @@ ok(/≈/.test(A.asisZonaTxt('bici', 2, { u: {}, edad: 40 })), 'sin umbral, pulso
 // mismos cortes que Correr (HR_ZONAS): con umbral 150, Z2 128–133, Z3 134–140, Z4 141–148, Z5 desde 149
 ['128–133', '134–140', '141–148'].forEach((r, i) => ok(new RegExp(r + ' lpm').test(A.asisZonaTxt('carrera', i + 2, { u: { pulsoUmbralCarrera: 150 } })), 'Z' + (i + 2) + ' como en Correr: ' + r));
 ok(/149–157 lpm/.test(A.asisZonaTxt('carrera', 5, { u: { pulsoUmbralCarrera: 150 } })), 'Z5 desde 149 como en Correr');
+// bici: Friel de ciclismo, como Bici Indoor (HRZ): con umbral 150, Z2 122–134, Z3 135–140, Z4 141–149
+['122–134', '135–140', '141–149'].forEach((r, i) => ok(new RegExp(r + ' lpm').test(A.asisZonaTxt('bici', i + 2, { u: { pulsoUmbralBici: 150 } })), 'bici Z' + (i + 2) + ' como en Bici: ' + r));
 ok(!/lpm/.test(A.asisZonaTxt('natacion', 2, { u: {}, edad: 40 })), 'natación solo con RPE');
 // sesiones con bloques
 const dia = A.asisSesionesDia(P, s1[0].fecha, ctxSin);
