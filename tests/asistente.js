@@ -39,8 +39,11 @@ ok(Pi.modelo === 'tradicional' && Pi.ciclo === 2, 'principiante → lineal 2:1')
 ok(A.asisPlan(tri, { u: {}, edad: 58 }).ciclo === 2, '50 años o más → 2:1');
 // zonas: pulso del umbral, ritmo y RPE; sin umbral, estimado con ≈
 const z = A.asisZonaTxt('carrera', 4, { u: { pulsoUmbralCarrera: 160, ritmoUmbralCarreraSegKm: 300 } });
-ok(/152–158 lpm/.test(z) && /4:57–5:15\/km/.test(z) && /RPE 7–8/.test(z), 'zona 4 de carrera: ' + z);
+ok(/151–158 lpm/.test(z) && /4:57–5:15\/km/.test(z) && /RPE 7–8/.test(z), 'zona 4 de carrera: ' + z);
 ok(/≈/.test(A.asisZonaTxt('bici', 2, { u: {}, edad: 40 })), 'sin umbral, pulso estimado');
+// mismos cortes que Correr (HR_ZONAS): con umbral 150, Z2 128–133, Z3 134–140, Z4 141–148, Z5 desde 149
+['128–133', '134–140', '141–148'].forEach((r, i) => ok(new RegExp(r + ' lpm').test(A.asisZonaTxt('carrera', i + 2, { u: { pulsoUmbralCarrera: 150 } })), 'Z' + (i + 2) + ' como en Correr: ' + r));
+ok(/149–157 lpm/.test(A.asisZonaTxt('carrera', 5, { u: { pulsoUmbralCarrera: 150 } })), 'Z5 desde 149 como en Correr');
 ok(!/lpm/.test(A.asisZonaTxt('natacion', 2, { u: {}, edad: 40 })), 'natación solo con RPE');
 // sesiones con bloques
 const dia = A.asisSesionesDia(P, s1[0].fecha, ctxSin);

@@ -1127,8 +1127,12 @@ const ASIS_REPARTO = { natacion: 22, bici: 45, carrera: 33, kayak: 25 };   // % 
 const ASIS_CAL_MAX = { natacion: 60, bici: 90, carrera: 60, kayak: 75 };   // tope de una sesión de calidad (min)
 const ASIS_MIN = { natacion: 30, bici: 35, carrera: 25, kayak: 30, fuerza: 30 };
 const ASIS_DIAS = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
-// zonas de pulso: % del pulso de umbral, mismas que Correr, Bici y Kayak (Z1 <85, Z2 85–89, Z3 90–94, Z4 95–99, Z5 ≥100)
-const ASIS_ZP = { 1: [0.72, 0.84], 2: [0.85, 0.89], 3: [0.90, 0.94], 4: [0.95, 0.99], 5: [1.00, 1.05] };
+// zonas de pulso: % del pulso de umbral, con los MISMOS cortes que Correr (HR_ZONAS): Z1 <85, Z2 85–89, Z3 89–94, Z4 94–99, Z5 ≥99.
+// Cada zona es [desde, hasta) como en Correr; en pulsaciones va de ceil(umbral·desde) a ceil(umbral·hasta)−1, así el número
+// coincide con el que marca Correr en vivo (Hugo, 3-dic: "¿Mi plan y Correr manejan el mismo criterio y las mismas pulsaciones?").
+// Z1 arranca en 72 % y Z5 llega a 105 % solo para dar un rango que se pueda indicar.
+const ASIS_ZP = { 1: [0.72, 0.85], 2: [0.85, 0.89], 3: [0.89, 0.94], 4: [0.94, 0.99], 5: [0.99, 1.05] };
+function asisLpmZona(pu, z) { const r = ASIS_ZP[z]; return [Math.ceil(pu * r[0] - 1e-9), Math.ceil(pu * r[1] - 1e-9) - 1]; }
 const ASIS_ZRITMO = { 1: [1.30, 1.45], 2: [1.15, 1.29], 3: [1.06, 1.14], 4: [0.99, 1.05], 5: [0.92, 0.98] };   // × ritmo de umbral (s/km)
 const ASIS_ZFTP = { 1: [0.45, 0.55], 2: [0.56, 0.75], 3: [0.76, 0.90], 4: [0.91, 1.05], 5: [1.06, 1.20] };    // × FTP (Coggan)
 const ASIS_RPE = { 1: '2–3, muy suave', 2: '3–4, cómodo: podés charlar', 3: '5–6, moderado: frases cortas', 4: '7–8, fuerte sostenido', 5: '9, muy fuerte' };
@@ -1364,7 +1368,7 @@ function asisZonaTxt(dep, z, ctx) {
   let pu = dep === 'carrera' ? u.pulsoUmbralCarrera : dep === 'bici' ? u.pulsoUmbralBici : dep === 'kayak' ? u.pulsoUmbralKayak : null;
   let est = false;
   if (!pu && edad && dep !== 'natacion' && dep !== 'fuerza') { pu = (208 - 0.7 * edad) * (dep === 'bici' ? 0.87 : 0.9); est = true; }   // Tanaka; umbral ≈ 90 % (87 % en bici)
-  if (pu) { const r = ASIS_ZP[z]; partes.push((est ? '≈' : '') + Math.round(pu * r[0]) + '–' + Math.round(pu * r[1]) + ' lpm'); }
+  if (pu) { const l = asisLpmZona(pu, z); partes.push((est ? '≈' : '') + l[0] + '–' + l[1] + ' lpm'); }
   if (dep === 'carrera' && u.ritmoUmbralCarreraSegKm) { const r = ASIS_ZRITMO[z]; partes.push(asisMmss(u.ritmoUmbralCarreraSegKm * r[0]) + '–' + asisMmss(u.ritmoUmbralCarreraSegKm * r[1]) + '/km'); }
   if (dep === 'bici' && u.ftpBici) { const r = ASIS_ZFTP[z]; partes.push(Math.round(u.ftpBici * r[0]) + '–' + Math.round(u.ftpBici * r[1]) + ' W'); }
   partes.push('RPE ' + ASIS_RPE[z]);
@@ -6293,10 +6297,12 @@ async function leerCorrerDesdeIDB() {
     return { estado: 'ok', lista: Array.isArray(lista) ? lista : [] };
   } finally { db.close(); }
 }
-function cortesIntensidad(deporte) { return deporte === 'bici' ? { baja: 0.75, alta: 1.05 } : { baja: 0.90, alta: 1.00 }; }
+function cortesIntensidad(deporte) { return deporte === 'bici' ? { baja: 0.75, alta: 1.05 } : { baja: 0.89, alta: 0.99 }; }
+// pulso: con los cortes de las zonas de Correr → baja = Z1–Z2 (< 89 %), media = Z3–Z4, alta = Z5 (desde 99 %). Bici, por FTP, como antes.
 function claseIntensidad(razon, deporte) {
   const c = cortesIntensidad(deporte);
-  return razon < c.baja ? 'baja' : (razon <= c.alta ? 'media' : 'alta');
+  if (deporte === 'bici') return razon < c.baja ? 'baja' : (razon <= c.alta ? 'media' : 'alta');
+  return razon < c.baja ? 'baja' : (razon < c.alta ? 'media' : 'alta');
 }
 function analizarSesionCorrer(s, umbralPulsoActual) {
   const pts = puntosCorrerDesdeCompacto(s.puntos).sort((a, b) => a.t - b.t);
@@ -6459,7 +6465,7 @@ function calcularEficiencia(ctx, per) {
 }
 
 /* ========================= INFORME: DISTRIBUCIÓN DE INTENSIDAD ========================= */
-// Tres zonas (modelo polarizado): baja (< 90% del umbral de pulso o < 76% del FTP), media y alta (> 100% del pulso umbral o > 105% del FTP).
+// Tres zonas (modelo polarizado): baja (Z1–Z2: < 89% del umbral de pulso, o < 76% del FTP), media y alta (Z5: desde 99% del pulso umbral, o > 105% del FTP).
 // El 80/20 apunta a ~80% del tiempo en baja y ~20% en alta, con poca zona media ("zona gris"). Los cortes son una convención.
 
 function claseDeSesionPorMedia(s, ctx) {
