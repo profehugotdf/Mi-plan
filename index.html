@@ -3182,6 +3182,10 @@ function fechaLocalISO(fechaOrigen) {
 
 // sesiones de Correr leídas de su base IndexedDB (ver cargarSesionesCorrerDeBase, más abajo)
 const _correrBase = { sesiones: [], estado: 'sin-leer', total: 0 };
+// 3-dic: Kayak (v166) y Fuerza también guardan las sesiones completas en su base (IndexedDB) y dejan en localStorage
+// un resumen sin muestras; si el espacio compartido se llena, ese resumen puede faltar. Se leen igual que Correr.
+const _otrasBases = { kayak: { db: 'kayak_almacen', clave: 'kayak_sesiones', sesiones: [], estado: 'sin-leer', total: 0 },
+                      fuerza: { db: 'fuerza_almacen', clave: 'fuerza_sesiones', sesiones: [], estado: 'sin-leer', total: 0 } };
 
 function leerSesionesCrudas() {
   function tryParse(key) {
@@ -3217,7 +3221,7 @@ function leerSesionesCrudas() {
       _x: { peaks: s.peaks || null, best20Power: s.best20Power || null, zonesP: s.zonesP || null, zonesHR: s.zonesHR || null },
     });
   });
-  tryParse('kayak_sesiones').forEach((s) => {
+  fusionarSesionesCorrer(tryParse('kayak_sesiones'), _otrasBases.kayak.sesiones).forEach((s) => { // 3-dic: + la base de Kayak (v166)
     if (!s.fecha) return;
     out.push({
       deporte: 'kayak', fecha: fechaLocalISO(s.fecha), horaInicio: horaDeFecha(s.fecha),
@@ -3245,7 +3249,7 @@ function leerSesionesCrudas() {
       pulsoMax: s.pulsoMax || null,
     });
   });
-  tryParse('fuerza_sesiones').forEach((s) => {
+  fusionarSesionesCorrer(tryParse('fuerza_sesiones'), _otrasBases.fuerza.sesiones).forEach((s) => { // 3-dic: + la base de Fuerza
     if (!s.fecha) return;
     const duracionSeg = s.duracionSeg != null ? s.duracionSeg : (s.duracionMin != null ? s.duracionMin * 60 : 0);
     out.push({
@@ -4207,6 +4211,7 @@ function diagnosticarDisciplinasVacias() {
       (otras.length ? ' · otras claves: ' + otras.join(', ') : ''));
   });
   msgs.push('Base de Correr: ' + _correrBase.estado + (_correrBase.total ? ' (' + _correrBase.total + ' sesiones)' : ''));
+  ['kayak', 'fuerza'].forEach((a) => { const B = _otrasBases[a]; msgs.push('Base de ' + (a === 'kayak' ? 'Kayak' : 'Fuerza') + ': ' + B.estado + (B.total ? ' (' + B.total + ' sesiones)' : '')); });
   el.textContent = msgs.length > 1 ? '⚠ Sin sesiones leídas — ' + msgs.join(' | ') : '';
   el.style.display = msgs.length > 1 ? 'block' : 'none';
   if (msgs.length > 1 && window.indexedDB && indexedDB.databases) {
@@ -7527,6 +7532,39 @@ function cargarSesionesCorrerDeBase() {
   };
 }
 
+// Lee las sesiones completas de la base de otra app (solo lectura: si la base no existe, no la crea).
+// Las muestras pesan: solo se conservan las de los últimos 30 días (puntos en Kayak, pulsoMuestras en Fuerza).
+function cargarSesionesDeBaseApp(B) {
+  if (!window.indexedDB) { B.estado = 'sin-indexeddb'; return; }
+  let rq;
+  try { rq = indexedDB.open(B.db); } catch (e) { B.estado = 'error: ' + e.message; return; }
+  rq.onupgradeneeded = (ev) => { try { ev.target.transaction.abort(); } catch (e) {} };
+  rq.onerror = () => { if (B.estado === 'sin-leer') B.estado = 'sin base en este navegador'; };
+  rq.onsuccess = () => {
+    const db = rq.result;
+    try {
+      if (!db.objectStoreNames.contains('datos')) { B.estado = 'base sin datos'; db.close(); return; }
+      const g = db.transaction('datos', 'readonly').objectStore('datos').get(B.clave);
+      g.onsuccess = () => {
+        try {
+          const lista = g.result ? JSON.parse(g.result) : [];
+          const limite = Date.now() - 30 * 86400000;
+          lista.forEach((x) => {
+            const t = x && x.fecha ? new Date(String(x.fecha).length === 10 ? x.fecha + 'T12:00:00' : x.fecha).getTime() : 0;
+            if (x && t < limite) { delete x.puntos; delete x.pulsoMuestras; delete x.logCSC; delete x.logCamara; delete x.logFrenada; delete x.logTramo; }
+          });
+          B.sesiones = lista.filter((x) => x && x.fecha);
+          B.total = B.sesiones.length;
+          B.estado = 'ok';
+        } catch (e) { B.estado = 'error al leer: ' + e.message; }
+        db.close();
+        if (B.total) refrescarTrasLeerCorrer();
+      };
+      g.onerror = () => { B.estado = 'error al leer la base'; db.close(); };
+    } catch (e) { B.estado = 'error: ' + e.message; try { db.close(); } catch (e2) {} }
+  };
+}
+
 function refrescarTrasLeerCorrer() {
   [renderHoy, recalcularCalorias, renderVolumen, renderCalendario, renderMinimos].forEach((f) => {
     try { if (typeof f === 'function') f(); } catch (e) { console.error(e); }
@@ -7536,6 +7574,7 @@ function refrescarTrasLeerCorrer() {
 /* ========================= INIT ========================= */
 
 cargarSesionesCorrerDeBase(); // respaldo asíncrono: cuando termina, vuelve a dibujar
+cargarSesionesDeBaseApp(_otrasBases.kayak); cargarSesionesDeBaseApp(_otrasBases.fuerza); // 3-dic
 importarDesdeRumbo(); // antes de dibujar, así lo que mandó Rumbo ya aparece
 limpiarDuplicadosRumbo(); // si Correr/Kayak/Bici grabaron la misma salida, cuenta la de la app dedicada
 
