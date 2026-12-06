@@ -856,6 +856,12 @@
       </div>
     </div>
 
+    <div class="card" id="cardZonasReloj">
+      <h3>Zonas de pulso para el reloj (Garmin)</h3>
+      <p class="hint" style="margin-bottom:8px">Son las mismas zonas de Correr, Bici y Kayak: tabla de Friel sobre tu pulso de umbral (Correr y Kayak con la de carrera, Bici con la de ciclismo). Si tu reloj calcula las zonas por % de la FC máxima, el tiempo por zona que muestra Garmin no va a coincidir con el de las apps. Cargalas en Garmin Connect, en las zonas de FC de cada deporte (el nombre del menú cambia según el modelo), con estos límites o con tu pulso de umbral si lo calcula por % de umbral de lactato. Si el reloj no tiene zonas propias para kayak, usa las generales: cargá ahí las de Kayak.</p>
+      <div id="zonasRelojCuerpo"></div>
+    </div>
+
     <div class="card" id="cardVo2">
       <h3>VO2 máx estimado</h3>
       <p class="hint" style="margin-bottom:8px">⚠️ Son <b>estimaciones de campo</b>, no una medición de laboratorio: sirven para ver hacia dónde vas, no como número exacto. Cada deporte se calcula con su propio método y abajo ves de dónde sale cada cifra.</p>
@@ -1127,14 +1133,35 @@ const ASIS_REPARTO = { natacion: 22, bici: 45, carrera: 33, kayak: 25 };   // % 
 const ASIS_CAL_MAX = { natacion: 60, bici: 90, carrera: 60, kayak: 75 };   // tope de una sesión de calidad (min)
 const ASIS_MIN = { natacion: 30, bici: 35, carrera: 25, kayak: 30, fuerza: 30 };
 const ASIS_DIAS = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
-// zonas de pulso: % del pulso de umbral, con los MISMOS cortes que Correr (HR_ZONAS): Z1 <85, Z2 85–89, Z3 89–94, Z4 94–99, Z5 ≥99.
-// Cada zona es [desde, hasta) como en Correr; en pulsaciones va de ceil(umbral·desde) a ceil(umbral·hasta)−1, así el número
-// coincide con el que marca Correr en vivo (Hugo, 3-dic: "¿Mi plan y Correr manejan el mismo criterio y las mismas pulsaciones?").
-// Z1 arranca en 72 % y Z5 llega a 105 % solo para dar un rango que se pueda indicar.
-const ASIS_ZP = { 1: [0.72, 0.85], 2: [0.85, 0.89], 3: [0.89, 0.94], 4: [0.94, 0.99], 5: [0.99, 1.05] };
-// Bici: zonas de Friel para CICLISMO sobre el umbral de pulso de bici, las mismas de Bici Indoor (HRZ, en vivo y en el historial):
-// Z1 <81, Z2 81–89, Z3 90–93, Z4 94–99, Z5 ≥100 (Hugo, 3-dic, eligió "Friel de ciclismo para bici").
-const ASIS_ZP_BICI = { 1: [0.70, 0.81], 2: [0.81, 0.90], 3: [0.90, 0.94], 4: [0.94, 1.00], 5: [1.00, 1.06] };
+// ZONAS DE PULSO (6-dic, Hugo: "consistente y adecuada para cada disciplina y que no genere confusiones en Garmin"): tabla de Friel
+// sobre el pulso de umbral (LTHR), UNA por disciplina y la misma en Correr, Bici, Kayak y acá. Cortes en % del umbral:
+// carrera y kayak 85 / 90 / 95 / 100 (Z5a 100–103, 5b 103–106, 5c 106+); ciclismo 81 / 90 / 94 / 100 (igual 5a/5b/5c).
+// Cada zona es [desde, hasta); en pulsaciones va de ceil(umbral·desde) a ceil(umbral·hasta)−1, así el número coincide con el
+// que marca la app de cada deporte en vivo. Antes acá y en Correr iban 89 / 94 / 99 (un punto corridos respecto de Friel).
+const ZP_CORTES = { carrera: [0.85, 0.90, 0.95, 1.00, 1.03, 1.06], bici: [0.81, 0.90, 0.94, 1.00, 1.03, 1.06] };   // kayak usa 'carrera'
+const ZP_NOMBRES = { 1: 'Recuperación', 2: 'Aeróbico', 3: 'Tempo', 4: 'Subumbral', 5: 'Umbral y superior' };   // en 7 zonas: Z5a Umbral, Z5b Capacidad aeróbica, Z5c Anaeróbico
+// Z1 arranca en 72 % (70 % en bici) y Z5 llega a 106 % solo para dar un rango que se pueda indicar.
+function zpArmar(dep) { const c = ZP_CORTES[dep]; return { 1: [dep === 'bici' ? 0.70 : 0.72, c[0]], 2: [c[0], c[1]], 3: [c[1], c[2]], 4: [c[2], c[3]], 5: [c[3], c[5]] }; }
+const ASIS_ZP = zpArmar('carrera');
+const ASIS_ZP_BICI = zpArmar('bici');
+// pulsaciones [desde, hasta] de un tramo [a, b) del umbral
+function zpBpm(u, a, b) { return [Math.ceil(u * a - 1e-9), Math.ceil(u * b - 1e-9) - 1]; }
+// Tabla lista para cargar en el reloj: una por disciplina con pulso de umbral. filas: Z1 (hasta X), Z2–Z4 (X–Y), Z5 (desde X) y sus tres subzonas.
+function zpTablaReloj(u) {
+  u = u || {};
+  const defs = [['Correr', 'carrera', u.pulsoUmbralCarrera], ['Bici', 'bici', u.pulsoUmbralBici], ['Kayak', 'carrera', u.pulsoUmbralKayak]];
+  return defs.filter((d) => d[2] > 0).map((d) => {
+    const c = ZP_CORTES[d[1]], um = d[2];
+    const filas = [1, 2, 3, 4, 5].map((z) => {
+      const lo = z === 1 ? 0 : zpBpm(um, c[z - 2], c[z - 1])[0];
+      const hi = z === 5 ? null : zpBpm(um, z === 1 ? 0 : c[z - 2], c[z - 1])[1];
+      return { z, nombre: ZP_NOMBRES[z], lo, hi };
+    });
+    const sub = [['5a', 'Umbral', c[3], c[4]], ['5b', 'Capacidad aeróbica', c[4], c[5]], ['5c', 'Anaeróbico', c[5], null]].map((x) => ({
+      id: x[0], nombre: x[1], lo: zpBpm(um, x[2], x[2] + 1)[0], hi: x[3] == null ? null : zpBpm(um, x[2], x[3])[1] }));
+    return { deporte: d[0], tabla: d[1], umbral: um, filas, sub };
+  });
+}
 function asisLpmZona(pu, z, dep) { const r = (dep === 'bici' ? ASIS_ZP_BICI : ASIS_ZP)[z]; return [Math.ceil(pu * r[0] - 1e-9), Math.ceil(pu * r[1] - 1e-9) - 1]; }
 const ASIS_ZRITMO = { 1: [1.30, 1.45], 2: [1.15, 1.29], 3: [1.06, 1.14], 4: [0.99, 1.05], 5: [0.92, 0.98] };   // × ritmo de umbral (s/km)
 const ASIS_ZFTP = { 1: [0.45, 0.55], 2: [0.56, 0.75], 3: [0.76, 0.90], 4: [0.91, 1.05], 5: [1.06, 1.20] };    // × FTP (Coggan)
@@ -2537,6 +2564,19 @@ document.getElementById('btnRecalcularCalorias').addEventListener('click', () =>
   toast('Calorías recalculadas ✓');
 });
 
+function renderZonasReloj() {
+  const el = document.getElementById('zonasRelojCuerpo');
+  if (!el) return;
+  const tablas = zpTablaReloj(leerUmbrales());
+  if (!tablas.length) { el.innerHTML = '<p class="hint">Cargá tu pulso de umbral (arriba) para ver los límites en pulsaciones.</p>'; return; }
+  const rng = (f) => f.hi == null ? ('desde ' + f.lo) : (f.lo === 0 ? ('hasta ' + f.hi) : (f.lo + ' – ' + f.hi));
+  el.innerHTML = tablas.map((t) =>
+    '<div style="margin-bottom:12px"><div style="font-weight:700;margin-bottom:4px">' + esc(t.deporte) + ' · umbral ' + t.umbral + ' lpm <span class="hint">(tabla de ' + (t.tabla === 'bici' ? 'ciclismo' : 'carrera') + ')</span></div>' +
+    '<table style="width:100%;border-collapse:collapse;font-size:0.9rem">' +
+    t.filas.map((f) => '<tr><td style="padding:3px 4px">Z' + f.z + ' ' + esc(f.nombre) + '</td><td style="padding:3px 4px;text-align:right">' + rng(f) + ' lpm</td></tr>').join('') +
+    t.sub.map((f) => '<tr class="hint"><td style="padding:1px 4px 1px 18px">Z' + esc(f.id) + ' ' + esc(f.nombre) + '</td><td style="padding:1px 4px;text-align:right">' + rng(f) + '</td></tr>').join('') +
+    '</table></div>').join('');
+}
 function cargarFormularioUmbrales() {
   const u = leerUmbrales();
   document.getElementById('uRitmoCarrera').value = u.ritmoUmbralCarreraSegKm ? segARelojes(u.ritmoUmbralCarreraSegKm) : '';
@@ -2547,6 +2587,7 @@ function cargarFormularioUmbrales() {
   document.getElementById('uRitmoNatacion').value = u.ritmoUmbralNatacion100m ? segARelojes(u.ritmoUmbralNatacion100m) : '';
   actualizarRitmoKmh();
   document.getElementById('umbralesActualizado').textContent = u.actualizado ? ('Última actualización: ' + u.actualizado) : 'Todavía no cargaste ningún umbral.';
+  renderZonasReloj();
   const agrupadoUmbrales = agruparHistorialPorPeriodo(u.historial || [], periodoHistorial, ['ritmoUmbralCarreraSegKm', 'ftpBici']);
   const historialConKmh = agrupadoUmbrales.map((h) => Object.assign({}, h, {
     velUmbralKmh: h.ritmoUmbralCarreraSegKm ? Math.round((3600 / h.ritmoUmbralCarreraSegKm) * 10) / 10 : null,

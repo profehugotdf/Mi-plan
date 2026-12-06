@@ -3,7 +3,7 @@ const fs = require('fs'), path = require('path'), assert = require('assert');
 const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 const i = html.indexOf('/*ASIS-INI*/'), j = html.indexOf('/*ASIS-FIN*/');
 assert(i > 0 && j > i, 'no encuentro el bloque ASIS');
-const A = new Function(html.slice(i, j) + '; return { asisPlan, asisSesionesSemana, asisSesionesDia, asisValidar, asisZonaTxt, asisSumar, asisConfigCiclo };')();
+const A = new Function(html.slice(i, j) + '; return { asisPlan, asisSesionesSemana, asisSesionesDia, asisValidar, asisZonaTxt, asisSumar, asisConfigCiclo, zpTablaReloj };')();
 let n = 0; const ok = (c, m) => { assert(c, m); n++; };
 
 const inicio = '2026-11-23';
@@ -39,13 +39,23 @@ ok(Pi.modelo === 'tradicional' && Pi.ciclo === 2, 'principiante → lineal 2:1')
 ok(A.asisPlan(tri, { u: {}, edad: 58 }).ciclo === 2, '50 años o más → 2:1');
 // zonas: pulso del umbral, ritmo y RPE; sin umbral, estimado con ≈
 const z = A.asisZonaTxt('carrera', 4, { u: { pulsoUmbralCarrera: 160, ritmoUmbralCarreraSegKm: 300 } });
-ok(/151–158 lpm/.test(z) && /4:57–5:15\/km/.test(z) && /RPE 7–8/.test(z), 'zona 4 de carrera: ' + z);
+ok(/152–159 lpm/.test(z) && /4:57–5:15\/km/.test(z) && /RPE 7–8/.test(z), 'zona 4 de carrera: ' + z);
 ok(/≈/.test(A.asisZonaTxt('bici', 2, { u: {}, edad: 40 })), 'sin umbral, pulso estimado');
-// mismos cortes que Correr (HR_ZONAS): con umbral 150, Z2 128–133, Z3 134–140, Z4 141–148, Z5 desde 149
-['128–133', '134–140', '141–148'].forEach((r, i) => ok(new RegExp(r + ' lpm').test(A.asisZonaTxt('carrera', i + 2, { u: { pulsoUmbralCarrera: 150 } })), 'Z' + (i + 2) + ' como en Correr: ' + r));
-ok(/149–157 lpm/.test(A.asisZonaTxt('carrera', 5, { u: { pulsoUmbralCarrera: 150 } })), 'Z5 desde 149 como en Correr');
+// Friel de carrera (Correr y Kayak): con umbral 150, Z2 128–134, Z3 135–142, Z4 143–149, Z5 desde 150
+['128–134', '135–142', '143–149'].forEach((r, i) => ok(new RegExp(r + ' lpm').test(A.asisZonaTxt('carrera', i + 2, { u: { pulsoUmbralCarrera: 150 } })), 'Z' + (i + 2) + ' como en Correr: ' + r));
+ok(/150–158 lpm/.test(A.asisZonaTxt('carrera', 5, { u: { pulsoUmbralCarrera: 150 } })), 'Z5 desde 150 (el umbral) como en Correr');
+ok(/143–149 lpm/.test(A.asisZonaTxt('kayak', 4, { u: { pulsoUmbralKayak: 150 } })), 'kayak con la tabla de carrera');
 // bici: Friel de ciclismo, como Bici Indoor (HRZ): con umbral 150, Z2 122–134, Z3 135–140, Z4 141–149
 ['122–134', '135–140', '141–149'].forEach((r, i) => ok(new RegExp(r + ' lpm').test(A.asisZonaTxt('bici', i + 2, { u: { pulsoUmbralBici: 150 } })), 'bici Z' + (i + 2) + ' como en Bici: ' + r));
+// tabla para el reloj: la misma regla, con subzonas de la Z5
+const T = A.zpTablaReloj({ pulsoUmbralCarrera: 150, pulsoUmbralBici: 137, pulsoUmbralKayak: 112 });
+ok(T.length === 3 && T.map((x) => x.deporte).join() === 'Correr,Bici,Kayak', 'una tabla por deporte con umbral');
+const rr = (x) => x.filas.map((f) => f.lo + '-' + f.hi).join(' ');
+ok(rr(T[0]) === '0-127 128-134 135-142 143-149 150-null', 'Correr 150: ' + rr(T[0]));
+ok(T[0].sub.map((f) => f.lo + '-' + f.hi).join(' ') === '150-154 155-158 159-null', 'Z5a/5b/5c de Correr: ' + T[0].sub.map((f) => f.lo + '-' + f.hi));
+ok(rr(T[1]) === '0-110 111-123 124-128 129-136 137-null', 'Bici 137 (ciclismo): ' + rr(T[1]));
+ok(rr(T[2]) === '0-95 96-100 101-106 107-111 112-null', 'Kayak 112 (carrera): ' + rr(T[2]));
+ok(A.zpTablaReloj({}).length === 0, 'sin umbrales no hay tablas');
 ok(!/lpm/.test(A.asisZonaTxt('natacion', 2, { u: {}, edad: 40 })), 'natación solo con RPE');
 // sesiones con bloques
 const dia = A.asisSesionesDia(P, s1[0].fecha, ctxSin);
