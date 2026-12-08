@@ -4940,6 +4940,41 @@ function textoListoEn(ms) {
   return ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'][d.getDay()] + ' ' + hm;
 }
 
+// ===== INICIO SALTOS PURO =====
+// CMJ contra tu promedio (Hugo, 8-dic): lee `entrenamiento_saltos` de Fuerza ([{fecha:'AAAA-MM-DD', tipo, alturaCm, ...}]).
+// Señal orientativa de fatiga neuromuscular; no entra en el veredicto del semáforo.
+function saltosNormalizar(lista) {
+  if (!Array.isArray(lista)) return [];
+  return lista.filter((x) => x && String(x.tipo || '').toLowerCase() === 'cmj' && /^\d{4}-\d{2}-\d{2}/.test(String(x.fecha || '')) && Number(x.alturaCm) > 0 && Number(x.alturaCm) < 120)
+    .map((x) => ({ fecha: String(x.fecha).slice(0, 10), alturaCm: Number(x.alturaCm), fps: Number(x.fpsCaptura) || null }));
+}
+// Mejor CMJ de cada día (como en Fuerza); devuelve [{fecha, alturaCm}] ordenado por fecha
+function saltosMejorPorDia(cmj) {
+  const m = {};
+  cmj.forEach((x) => { if (!m[x.fecha] || x.alturaCm > m[x.fecha]) m[x.fecha] = x.alturaCm; });
+  return Object.keys(m).sort().map((f) => ({ fecha: f, alturaCm: m[f] }));
+}
+function saltosDiasEntre(a, b) { return Math.round((Date.UTC(+b.slice(0, 4), +b.slice(5, 7) - 1, +b.slice(8, 10)) - Date.UTC(+a.slice(0, 4), +a.slice(5, 7) - 1, +a.slice(8, 10))) / 86400000); }
+// → null si no hay CMJ; si no, {fecha, alturaCm, hace, prom, n, pct, nivel}
+function saltosAnalizar(lista, hoy) {
+  const dias = saltosMejorPorDia(saltosNormalizar(lista)).filter((d) => d.fecha <= hoy);
+  if (!dias.length) return null;
+  const ult = dias[dias.length - 1];
+  const prev = dias.slice(0, -1).filter((d) => saltosDiasEntre(d.fecha, ult.fecha) <= 28);
+  const out = { fecha: ult.fecha, alturaCm: ult.alturaCm, hace: saltosDiasEntre(ult.fecha, hoy), n: prev.length, prom: null, pct: null, nivel: 'gris' };
+  if (prev.length < 3) return out;
+  out.prom = prev.reduce((t, d) => t + d.alturaCm, 0) / prev.length;
+  out.pct = (ult.alturaCm - out.prom) / out.prom * 100;
+  // bandas orientativas: una baja de ~5 % ya supera el ruido de medición (1 cuadro a 240 fps ≈ 2 %)
+  out.nivel = out.pct <= -10 ? 'rojo' : (out.pct <= -5 ? 'amarillo' : 'verde');
+  return out;
+}
+// ===== FIN SALTOS PURO =====
+
+function leerSaltos() {
+  try { return JSON.parse(localStorage.getItem('entrenamiento_saltos')) || []; } catch (e) { return []; }
+}
+
 function calcularReadinessHoy() {
   const hoy = hoyISO();
   const senales = [];
@@ -5001,6 +5036,19 @@ function calcularReadinessHoy() {
     }
     senales.push({ label: 'Recuperación', detalle: det, nivel: niv, info: true });
   } catch (e) { console.warn('recuperación', e); }
+
+  // Salto (CMJ) contra el promedio de 28 días: informativo, solo si hay saltos guardados desde Fuerza
+  try {
+    const sa = saltosAnalizar(leerSaltos(), hoy);
+    if (sa) {
+      const f1 = (v) => (Math.round(v * 10) / 10).toString().replace('.', ',');
+      const cuando = sa.hace === 0 ? 'hoy' : (sa.hace === 1 ? 'ayer' : 'hace ' + sa.hace + ' días');
+      let det;
+      if (sa.prom == null) det = 'CMJ ' + f1(sa.alturaCm) + ' cm (' + cuando + ') · faltan saltos para armar tu promedio (hacen falta 3 días con CMJ en los 28 días anteriores)';
+      else det = 'CMJ ' + f1(sa.alturaCm) + ' cm (' + cuando + ') · ' + (sa.pct > 0 ? '+' : '') + f1(sa.pct) + ' % vs tu promedio de ' + f1(sa.prom) + ' cm · orientativo' + (sa.hace > 3 ? ' · salto viejo' : '');
+      senales.push({ label: 'Salto', detalle: det, nivel: sa.hace > 3 ? 'gris' : sa.nivel, info: true });
+    }
+  } catch (e) { console.warn('saltos', e); }
 
   let veredicto = 'verde';
   const paraVeredicto = senales.filter((x) => !x.info);
