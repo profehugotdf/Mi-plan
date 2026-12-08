@@ -3,12 +3,13 @@ const fs = require('fs'), path = require('path'), assert = require('assert');
 const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 const i = html.indexOf('/*ASIS-INI*/'), j = html.indexOf('/*ASIS-FIN*/');
 assert(i > 0 && j > i, 'no encuentro el bloque ASIS');
-const A = new Function(html.slice(i, j) + '; return { asisPlan, asisSesionesSemana, asisSesionesDia, asisValidar, asisZonaTxt, asisSumar, asisConfigCiclo, zpTablaReloj, asisBaseReal, asisMinCarrera };')();
+const A = new Function(html.slice(i, j) + '; return { asisPlan, asisSesionesSemana, asisSesionesDia, asisValidar, asisZonaTxt, asisSumar, asisConfigCiclo, zpTablaReloj, asisBaseReal, asisMinCarrera, asisIntensidadCarrera, asisCaminarCorrer };')();
 let n = 0; const ok = (c, m) => { assert(c, m); n++; };
 
 const inicio = '2026-11-23';
 const tri = { objetivo: 'olimpico', nivel: 'medio', horas: 8, dias: [1, 2, 3, 4, 6, 0], diaLargo: 6, deportes: ['natacion', 'bici', 'carrera', 'fuerza'], inicio, eventoFecha: A.asisSumar(inicio, 104) };
 const ctxSin = { u: {}, edad: 45 };
+const ASIS_CAL = /umbral|vo2|ritmo|tempo/;
 const P = A.asisPlan(tri, ctxSin);
 ok(A.asisValidar(tri).length === 0, 'perfil válido');
 ok(P.fases.reduce((a, f) => a + f.semanas, 0) === P.n, 'las fases suman todas las semanas');
@@ -110,4 +111,50 @@ const Pn = Object.assign({}, tri, { nivel: 'inicio', horas: 10, deportes: ['carr
 const PP = A.asisPlan(Pn, ctxSin);
 ok(A.asisMinCarrera(A.asisSesionesSemana(PP, PP.semanas[0], ctxSin)) <= 75, 'principiante sin base: poca carrera la primera semana');
 ok(PP.porque.some((x) => /prudente/.test(x)), 'avisa que empieza prudente');
+
+// ---- progresión de carrera, caminar/correr, tendones y parate (8-dic) ----
+const bl = (plan, ctx, n, dep) => { const w = plan.semanas[n - 1]; const ds = []; for (let d = w.desde; d <= w.hasta; d = A.asisSumar(d, 1)) A.asisSesionesDia(plan, d, ctx).forEach((s) => ds.push(s)); return dep ? ds.filter((s) => s.dep === dep) : ds; };
+// 1) volumen e intensidad de carrera no suben en la misma semana
+const baseBuena = { v: 1, horas: 6, semanas: 4, min: { carrera: 120, bici: 150, natacion: 60, kayak: 0, fuerza: 60 } };
+const PI = A.asisPlan(Object.assign({}, tri, { topes: 1, base: baseBuena, horas: 10 }), ctxU);
+let hubo = 0, prevW = null;
+PI.semanas.forEach((w) => {
+  if (w.tipo !== 'carga') return;
+  const l = A.asisSesionesSemana(PI, w, ctxU);
+  if (prevW) {
+    const lp = A.asisSesionesSemana(PI, prevW, ctxU);
+    if (A.asisIntensidadCarrera(l) > A.asisIntensidadCarrera(lp)) { hubo++; ok(A.asisMinCarrera(l) <= Math.max(A.asisMinCarrera(lp), 25 * l.filter((x) => x.dep === 'carrera' && !x.extra).length) + 5, 'semana ' + w.n + ': cambia la intensidad y la carrera no sube (' + A.asisMinCarrera(l) + ' vs ' + A.asisMinCarrera(lp) + ')'); }
+  }
+  prevW = w;
+});
+ok(hubo >= 1, 'el plan tiene al menos un cambio de intensidad que probar');
+// 2) principiante: caminar/correr por etapas, continuo desde la semana 13, y sin calidad de carrera en las primeras 8 semanas
+ok(JSON.stringify([1, 3, 5, 7, 9, 11, 13].map((n) => A.asisCaminarCorrer(n))) === '[{"c":1,"w":2},{"c":2,"w":1},{"c":3,"w":1},{"c":5,"w":1},{"c":8,"w":1},{"c":12,"w":1},{"c":0,"w":0}]', 'etapas de caminar/correr');
+const PBeg = A.asisPlan(Object.assign({}, tri, { objetivo: 'base', eventoFecha: '', nivel: 'inicio', deportes: ['carrera', 'fuerza'], horas: 5, topes: 1, base: { v: 1, horas: 0, semanas: 0, min: { carrera: 0, bici: 0, natacion: 0, kayak: 0, fuerza: 0 } } }), ctxU);
+const run1 = bl(PBeg, ctxU, 1, 'carrera');
+ok(run1.length && run1.every((s) => s.bloques.some((x) => /trotando .* caminando/.test(x))), 'semana 1 de principiante: caminar y correr');
+ok(PBeg.semanas.filter((w) => w.n <= 8 && w.tipo === 'carga').every((w) => A.asisSesionesSemana(PBeg, w, ctxU).filter((x) => x.dep === 'carrera').every((x) => !ASIS_CAL.test(x.tipo))), 'sin calidad de carrera las primeras 8 semanas');
+ok(PBeg.n >= 12 && bl(PBeg, ctxU, 12, 'carrera').some((s) => /trotando/.test(s.bloques.join(' '))), 'semana 12 todavía con pausas cortas');
+// los planes sin topes no cambian
+const PViejo = A.asisPlan(Object.assign({}, tri, { objetivo: 'base', eventoFecha: '', nivel: 'inicio', deportes: ['carrera', 'fuerza'], horas: 5 }), ctxU);
+ok(bl(PViejo, ctxU, 1, 'carrera').every((s) => !/trotando/.test(s.bloques.join(' '))), 'plan viejo: sin caminar/correr');
+ok(bl(PViejo, ctxU, 1, 'fuerza').every((s) => !/Tendones/.test(s.bloques.join(' '))), 'plan viejo: fuerza como antes');
+// 3) fuerza: tendones desde el principio, saltos recién después de la preparación
+const PF = A.asisPlan(Object.assign({}, tri, { topes: 1, base: baseBuena, horas: 10 }), ctxU);
+const f1 = bl(PF, ctxU, 1, 'fuerza')[0].bloques.join(' | '), f8 = bl(PF, ctxU, 8, 'fuerza').filter((s) => !s.afin)[0].bloques.join(' | ');
+ok(/Tendones/.test(f1) && /saltos esperan/.test(f1) && !/Saltos suaves/.test(f1), 'semana 1: tendones, sin saltos: ' + f1);
+ok(/Saltos suaves/.test(f8), 'semana 8 (no principiante): saltos suaves');
+const fB = bl(PBeg, ctxU, 8, 'fuerza')[0].bloques.join(' | ');
+ok(/Tendones/.test(fB) && !/Saltos suaves/.test(fB) && /semana 13/.test(fB), 'principiante: saltos desde la semana 13');
+const f50 = bl(A.asisPlan(Object.assign({}, tri, { topes: 1, base: baseBuena, horas: 10 }), { u: ctxU.u, edad: 58 }), { u: ctxU.u, edad: 58 }, 8, 'fuerza').filter((s) => !s.afin)[0].bloques.join(' | ');
+ok(!/Saltos suaves/.test(f50) && /semana 10/.test(f50), '50 años o más: saltos desde la semana 10');
+// 4) vuelve de un parate
+const sesP = []; for (let k = 5; k < 15; k++) { sesP.push({ deporte: 'carrera', fecha: A.asisSumar(hoyT, -7 * k), duracionSeg: 5400 }, { deporte: 'bici', fecha: A.asisSumar(hoyT, -7 * k - 2), duracionSeg: 9000 }); }
+const BP = A.asisBaseReal(sesP, hoyT);
+ok(BP.semanas === 0 && BP.previa.semanas >= 4 && BP.previa.horas >= 3, 'base: casi nada reciente y mucho antes: ' + JSON.stringify(BP.previa));
+const PP2 = A.asisPlan(Object.assign({}, tri, { topes: 1, base: BP, horas: 8 }), ctxU);
+ok(PP2.parate && PP2.ciclo === 2, 'parate: ciclo 2:1');
+ok(Math.abs(PP2.semanas[0].horas - Math.round(BP.previa.horas * 0.5 * 4) / 4) < 0.26, 'parate: arranca en la mitad de lo que hacía: ' + PP2.semanas[0].horas + ' h vs ' + BP.previa.horas);
+ok(PP2.porque.some((x) => /parate/.test(x)), 'avisa que viene de un parate');
+ok(!A.asisPlan(Object.assign({}, tri, { topes: 1, base: baseBuena }), ctxU).parate, 'quien entrena no está de parate');
 console.log('asistente: ' + n + ' pruebas OK');
