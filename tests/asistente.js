@@ -3,7 +3,7 @@ const fs = require('fs'), path = require('path'), assert = require('assert');
 const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 const i = html.indexOf('/*ASIS-INI*/'), j = html.indexOf('/*ASIS-FIN*/');
 assert(i > 0 && j > i, 'no encuentro el bloque ASIS');
-const A = new Function(html.slice(i, j) + '; return { asisPlan, asisSesionesSemana, asisSesionesDia, asisValidar, asisZonaTxt, asisSumar, asisConfigCiclo, zpTablaReloj };')();
+const A = new Function(html.slice(i, j) + '; return { asisPlan, asisSesionesSemana, asisSesionesDia, asisValidar, asisZonaTxt, asisSumar, asisConfigCiclo, zpTablaReloj, asisBaseReal, asisMinCarrera };')();
 let n = 0; const ok = (c, m) => { assert(c, m); n++; };
 
 const inicio = '2026-11-23';
@@ -39,7 +39,7 @@ ok(Pi.modelo === 'tradicional' && Pi.ciclo === 2, 'principiante → lineal 2:1')
 ok(A.asisPlan(tri, { u: {}, edad: 58 }).ciclo === 2, '50 años o más → 2:1');
 // zonas: pulso del umbral, ritmo y RPE; sin umbral, estimado con ≈
 const z = A.asisZonaTxt('carrera', 4, { u: { pulsoUmbralCarrera: 160, ritmoUmbralCarreraSegKm: 300 } });
-ok(/152–159 lpm/.test(z) && /4:57–5:15\/km/.test(z) && /RPE 7–8/.test(z), 'zona 4 de carrera: ' + z);
+ok(/152–159 lpm/.test(z) && /5:00–5:18\/km/.test(z) && /RPE 7–8/.test(z), 'zona 4 de carrera: ' + z);
 ok(/≈/.test(A.asisZonaTxt('bici', 2, { u: {}, edad: 40 })), 'sin umbral, pulso estimado');
 // Friel de carrera (Correr y Kayak): con umbral 150, Z2 128–134, Z3 135–142, Z4 143–149, Z5 desde 150
 ['128–134', '135–142', '143–149'].forEach((r, i) => ok(new RegExp(r + ' lpm').test(A.asisZonaTxt('carrera', i + 2, { u: { pulsoUmbralCarrera: 150 } })), 'Z' + (i + 2) + ' como en Correr: ' + r));
@@ -71,4 +71,43 @@ const base = { disciplinas: { natacion: {}, bici: {}, carrera: {}, fuerza: {}, k
 const cfg = A.asisConfigCiclo(P, base);
 ok(cfg.totalDias === 105 && cfg.fechaInicio === inicio && cfg.asistente.perfil.objetivo === 'olimpico', 'config del ciclo');
 ok(Math.abs(Object.values(cfg.disciplinas).reduce((a, d) => a + d.pctInicio, 0) - 100) <= 2, 'los % suman ~100');
+
+// ---- carga real de partida y topes de subida (7-dic) ----
+// base real: promedio semanal de las últimas 4 semanas hasta ayer
+const hoyT = '2026-11-30', ses = [];
+for (let k = 0; k < 4; k++) { ses.push({ deporte: 'carrera', fecha: A.asisSumar(hoyT, -2 - 7 * k), duracionSeg: 3600 }); ses.push({ deporte: 'bici', fecha: A.asisSumar(hoyT, -4 - 7 * k), duracionSeg: 7200 }); }
+ses.push({ deporte: 'carrera', fecha: hoyT, duracionSeg: 3600 }, { deporte: 'carrera', fecha: A.asisSumar(hoyT, -40), duracionSeg: 3600 }, { deporte: 'Natación', fecha: A.asisSumar(hoyT, -3), duracionSeg: 1800 });
+const B = A.asisBaseReal(ses, hoyT);
+ok(B.min.carrera === 60 && B.min.bici === 120 && B.min.natacion === 8 && B.semanas === 4, 'base: ' + JSON.stringify(B));   // hoy y lo anterior a 28 días no cuentan; "Natación" con tilde se reconoce
+ok(Math.abs(B.horas - 3.1) < 0.06, 'horas semanales de la base: ' + B.horas);
+ok(A.asisBaseReal([], hoyT).semanas === 0, 'sin sesiones, sin base');
+// plan con topes: parte de lo que venía haciendo y nunca sube más del tope entre semanas de carga
+const nuevoP = Object.assign({}, tri, { topes: 1, base: { v: 1, horas: 5, semanas: 4, min: { carrera: 90, bici: 120, natacion: 60, kayak: 0, fuerza: 30 } } });
+const PN = A.asisPlan(nuevoP, ctxSin), PV = A.asisPlan(tri, ctxSin);
+ok(Math.abs(PN.semanas[0].horas - 5.25) < 0.01, 'primera semana = base + 5 %: ' + PN.semanas[0].horas);
+ok(PV.semanas[0].horas === Math.round(8 * 0.7 * 4) / 4, 'sin topes (planes viejos) todo igual que antes: ' + PV.semanas[0].horas);
+const cargas = PN.semanas.filter((w) => w.tipo === 'carga');
+cargas.forEach((w, i) => { if (i) ok(w.factor <= cargas[i - 1].factor * 1.15 + 1e-9, 'sube ≤ 15 % entre semanas de carga: sem ' + w.n); });
+ok(PN.porque.some((x) => /últimas 4 semanas/.test(x)) && PN.porque.some((x) => /tendones/.test(x)), 'explica la partida y los tendones');
+// quien venía entrenando muy poco (1 h/semana) no arranca en 4 h: la primera semana es de 2 h (el mínimo) y sube con el tope
+const PB = A.asisPlan(Object.assign({}, nuevoP, { base: { v: 1, horas: 1, semanas: 4, min: { carrera: 60, bici: 0, natacion: 0, kayak: 0, fuerza: 0 } } }), ctxSin);
+ok(PB.semanas[0].horas === 2, 'base de 1 h → primera semana de 2 h: ' + PB.semanas[0].horas);
+ok(PB.semanas[PB.semanas.length - 1].horas < 8 || PB.semanas.some((w) => w.tipo === 'carga' && w.horas <= 8), 'la rampa llega a lo que puede');
+// 50 años o más: tope de 10 %
+const PM = A.asisPlan(nuevoP, { u: {}, edad: 58 }), cm = PM.semanas.filter((w) => w.tipo === 'carga');
+cm.forEach((w, i) => { if (i) ok(w.factor <= cm[i - 1].factor * 1.10 + 1e-9, '≤ 10 % con 50+: sem ' + w.n); });
+// carrera: nunca más de +10 % sobre la semana de carga anterior (y la primera, sobre lo que corría)
+// (con umbrales cargados: sin umbral, la semana 1 reemplaza una sesión por un test de 55 min, que es otra regla)
+const ctxU = { u: { pulsoUmbralCarrera: 150, pulsoUmbralBici: 137 }, edad: 45 }, PU = A.asisPlan(nuevoP, ctxU);
+let prevC = nuevoP.base.min.carrera;
+PU.semanas.filter((w) => w.tipo === 'carga').forEach((w) => {
+  const m = A.asisMinCarrera(A.asisSesionesSemana(PU, w, ctxU));
+  ok(m <= Math.max(prevC * 1.10, 25 * 3) + 5, 'carrera sem ' + w.n + ': ' + m + ' min vs ' + prevC + ' antes');
+  prevC = m;
+});
+// quien no corre y empieza: la carrera arranca baja (referencia de 45 min) aunque pida muchas horas
+const Pn = Object.assign({}, tri, { nivel: 'inicio', horas: 10, deportes: ['carrera'], topes: 1, base: { v: 1, horas: 0, semanas: 0, min: { carrera: 0, bici: 0, natacion: 0, kayak: 0, fuerza: 0 } } });
+const PP = A.asisPlan(Pn, ctxSin);
+ok(A.asisMinCarrera(A.asisSesionesSemana(PP, PP.semanas[0], ctxSin)) <= 75, 'principiante sin base: poca carrera la primera semana');
+ok(PP.porque.some((x) => /prudente/.test(x)), 'avisa que empieza prudente');
 console.log('asistente: ' + n + ' pruebas OK');

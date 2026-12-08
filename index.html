@@ -1163,7 +1163,7 @@ function zpTablaReloj(u) {
   });
 }
 function asisLpmZona(pu, z, dep) { const r = (dep === 'bici' ? ASIS_ZP_BICI : ASIS_ZP)[z]; return [Math.ceil(pu * r[0] - 1e-9), Math.ceil(pu * r[1] - 1e-9) - 1]; }
-const ASIS_ZRITMO = { 1: [1.30, 1.45], 2: [1.15, 1.29], 3: [1.06, 1.14], 4: [0.99, 1.05], 5: [0.92, 0.98] };   // × ritmo de umbral (s/km)
+const ASIS_ZRITMO = { 1: [1.29, 1.45], 2: [1.14, 1.29], 3: [1.06, 1.14], 4: [1.00, 1.06], 5: [0.90, 1.00] };   // 7-dic: mismos cortes que PACE_ZONAS de Correr (antes 1.15/0.99/0.92, que no coincidían)   // × ritmo de umbral (s/km)
 const ASIS_ZFTP = { 1: [0.45, 0.55], 2: [0.56, 0.75], 3: [0.76, 0.90], 4: [0.91, 1.05], 5: [1.06, 1.20] };    // × FTP (Coggan)
 const ASIS_RPE = { 1: '2–3, muy suave', 2: '3–4, cómodo: podés charlar', 3: '5–6, moderado: frases cortas', 4: '7–8, fuerte sostenido', 5: '9, muy fuerte' };
 
@@ -1188,6 +1188,59 @@ function asisValidar(p) {
     else if (asisEntre(p.inicio, p.eventoFecha) < 13) e.push('La carrera tiene que estar al menos a 2 semanas.');
   }
   return e;
+}
+
+// CARGA REAL DE PARTIDA Y TOPES DE SUBIDA (7-dic, Hugo: "¿tiene en cuenta los tiempos de adaptación de los distintos tejidos?").
+// El sistema cardiovascular se adapta en pocas semanas; los tendones, el hueso y el cartílago tardan meses. Si el volumen (sobre todo el de
+// impacto) sube más rápido que eso, aparecen las lesiones por sobreuso. Por eso, en los planes nuevos (perfil.topes = 1):
+//  · la primera semana parte de lo que la persona viene entrenando (promedio semanal de las últimas 4 semanas, +5 %), no de un % fijo de sus horas máximas;
+//  · cada semana de carga sube como mucho un 15 % (10 % si empieza o tiene 50 años o más) sobre la semana de carga anterior;
+//  · los minutos de CARRERA (el deporte de más impacto) suben como mucho un 10 % por semana (o 10 min si el 10 % es muy poco), cualquiera sea el nivel;
+//    lo que sobra se pasa a las sesiones suaves de los deportes de menos impacto.
+// Son topes prudentes de uso general, no una ley: el "10 %" no tiene una base científica firme (solo se vieron más lesiones en corredores
+// novatos con aumentos muy grandes). El perfil guarda la carga de partida (perfil.base) para que el plan no cambie con el tiempo; los planes
+// anteriores (sin perfil.topes) se calculan como siempre.
+const ASIS_TOPE_TOTAL = 0.15, ASIS_TOPE_TOTAL_CUIDADO = 0.10, ASIS_TOPE_CARRERA = 0.10, ASIS_CARRERA_SIN_BASE = 45;   // min/semana de referencia si no corre
+function asisFmt(x, d) { return Number(x).toFixed(d).replace('.', ','); }
+function asisNormDep(d) { return String(d || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+// sesiones = [{deporte, fecha:'AAAA-MM-DD', duracionSeg}] → promedio semanal de las últimas 4 semanas completas hasta ayer
+function asisBaseReal(sesiones, hoy) {
+  const hasta = asisSumar(hoy, -1), desde = asisSumar(hoy, -28);
+  const min = { carrera: 0, bici: 0, natacion: 0, kayak: 0, fuerza: 0 }, semConDatos = {};
+  (sesiones || []).forEach((x) => {
+    const d = asisNormDep(x && x.deporte), f = x && x.fecha ? String(x.fecha).slice(0, 10) : '';
+    if (!(d in min) || f < desde || f > hasta) return;
+    const m = (x.duracionSeg || 0) / 60; if (!(m > 0)) return;
+    min[d] += m; semConDatos[Math.floor(asisEntre(desde, f) / 7)] = true;
+  });
+  const out = { v: 1, desde, hasta, min: {}, semanas: Object.keys(semConDatos).length };
+  let tot = 0; Object.keys(min).forEach((k) => { out.min[k] = Math.round(min[k] / 4); tot += min[k] / 4; });
+  out.horas = Math.round(tot / 60 * 10) / 10;
+  return out;
+}
+// minutos de carrera de una lista de sesiones (sin la transición, que es un agregado corto)
+function asisMinCarrera(lista) { return lista.filter((x) => x.dep === 'carrera' && !x.extra).reduce((a, x) => a + x.min, 0); }
+function asisTopeCarrera(plan, w, lista, O, ctx) {
+  const p = plan.p, base = p.base && p.base.semanas >= 2 ? p.base : null;
+  let ref = null;
+  for (let j = w.n - 2; j >= 0; j--) { if (plan.semanas[j].tipo === 'carga') { ref = asisMinCarrera(asisSesionesSemana(plan, plan.semanas[j], ctx)); break; } }
+  if (ref == null) ref = base ? Math.max(base.min.carrera || 0, ASIS_CARRERA_SIN_BASE) : (p.nivel === 'inicio' ? ASIS_CARRERA_SIN_BASE : null);
+  if (ref == null) return;
+  const correr = lista.filter((x) => x.dep === 'carrera' && !x.extra);
+  if (!correr.length) return;
+  // carga: +10 % (o +10 min cuando 10 % es muy poco); descarga: 75 % de la semana de carga anterior; afinación: no más del 80 %
+  const tope = Math.max(w.tipo === 'carga' ? Math.max(ref * (1 + ASIS_TOPE_CARRERA), ref + 10) : ref * (w.tipo === 'descarga' ? 0.75 : 0.8), correr.length * ASIS_MIN.carrera);
+  const total = asisMinCarrera(lista);
+  if (total <= tope) return;
+  // se reparte el tope en proporción, redondeando para abajo de a 5 min, con la larga siempre la más larga
+  const nuevas = correr.map((x) => Math.max(ASIS_MIN.carrera, Math.floor(x.min * tope / total / 5) * 5)).sort((x, y) => y - x);
+  const larga = correr.find((x) => x.larga);
+  const orden = larga ? [larga].concat(correr.filter((x) => x !== larga)) : correr;
+  orden.forEach((x, i) => { x.min = nuevas[i]; });
+  const sobra = total - asisMinCarrera(lista);
+  w.topeCarrera = true;
+  const otras = lista.filter((x) => x.dep !== 'carrera' && x.dep !== 'fuerza' && /^(suave|larga)$/.test(x.tipo)), tOtras = otras.reduce((a, x) => a + x.min, 0);
+  if (sobra > 0 && tOtras > 0) otras.forEach((x) => { x.min = asisR5(Math.min(x.larga ? (O.largo[x.dep] || 120) : Infinity, x.min + sobra * x.min / tOtras)); });
 }
 
 function asisPlan(p, ctx) {
@@ -1225,14 +1278,18 @@ function asisPlan(p, ctx) {
   const semanas = [];
   let iFase = 0, enFase = 0, kNoAfin = 0;
   const nNoAfin = n - afinSem;
-  const inicioF = p.nivel === 'inicio' ? 0.6 : 0.7;
+  let inicioF = p.nivel === 'inicio' ? 0.6 : 0.7;
+  const baseR = p.topes && p.base && p.base.semanas >= 2 ? p.base : null;
+  const topeTot = p.nivel === 'inicio' || (edad && edad >= 50) ? ASIS_TOPE_TOTAL_CUIDADO : ASIS_TOPE_TOTAL;
+  if (baseR) { inicioF = Math.max(0.2, Math.min(0.95, Math.max(baseR.horas * 1.05, 2) / p.horas));   // mínimo 2 h: menos no alcanza para armar sesiones
+    if (p.nivel === 'inicio') inicioF = Math.min(inicioF, 0.7); }
   const cargas = [];
   for (let i = 0; i < nNoAfin; i++) {
     const desc = (i + 1) % (ciclo + 1) === 0 && i < nNoAfin - 1;
     cargas.push(!desc);
   }
   const nCargas = cargas.filter(Boolean).length;
-  let jCarga = 0, fPrev = inicioF;
+  let jCarga = 0, fPrev = inicioF, topada = false;
   for (let i = 0; i < n; i++) {
     while (iFase < fases.length && enFase >= fases[iFase].semanas) { iFase++; enFase = 0; }
     const F = fases[Math.min(iFase, fases.length - 1)];
@@ -1242,7 +1299,11 @@ function asisPlan(p, ctx) {
     if (conEvento && hasta > p.eventoFecha) hasta = p.eventoFecha;
     let tipo, factor;
     if (i < nNoAfin) {
-      if (cargas[i]) { factor = nCargas > 1 ? inicioF + (1 - inicioF) * jCarga / (nCargas - 1) : 1; jCarga++; fPrev = factor; tipo = 'carga'; }
+      if (cargas[i]) {
+        factor = nCargas > 1 ? inicioF + (1 - inicioF) * jCarga / (nCargas - 1) : 1;
+        if (p.topes && jCarga > 0 && factor > fPrev * (1 + topeTot)) { factor = fPrev * (1 + topeTot); topada = true; }
+        jCarga++; fPrev = factor; tipo = 'carga';
+      }
       else { factor = fPrev * 0.6; tipo = 'descarga'; }
     } else {
       const ia = i - nNoAfin;
@@ -1261,8 +1322,14 @@ function asisPlan(p, ctx) {
     ? 'Semanas de carga y descarga 2:1 (dos de carga, una más liviana): ' + (p.nivel === 'inicio' ? 'al empezar, el cuerpo necesita más tiempo para asimilar.' : 'a partir de los 50 años la recuperación pide más tiempo.')
     : 'Semanas de carga y descarga 3:1: tres semanas subiendo y una más liviana para asimilar.');
   porque.push('El 80 % del tiempo es suave (Z1–Z2) y el 20 % de calidad: así mejora la resistencia sin acumular cansancio.');
+  if (p.topes) {
+    porque.push(baseR
+      ? 'Arrancás desde lo que ya venís entrenando: en las últimas 4 semanas hiciste en promedio ' + asisFmt(baseR.horas, 1) + ' h por semana, y la primera semana del plan es un poco más (' + asisFmt(Math.round(p.horas * inicioF * 4) / 4, 2) + ' h).'
+      : 'No hay entrenamientos recientes registrados, así que el plan empieza en un nivel prudente (' + Math.round(inicioF * 100) + ' % de tus horas máximas).');
+    porque.push('La carga sube como mucho ' + Math.round(topeTot * 100) + ' % por semana (y los minutos de carrera, ' + Math.round(ASIS_TOPE_CARRERA * 100) + ' %): el sistema cardiovascular se adapta en pocas semanas, pero los tendones y los huesos tardan meses, y ese desfase es una causa frecuente de lesiones por sobreuso. Si el volumen real queda por debajo de tus horas máximas durante un tiempo, es a propósito.');
+  }
   if (afinSem) porque.push('Las últimas ' + (afinSem === 2 ? 'dos semanas' : 'semana') + ' baja el volumen para llegar descansado a la carrera (afinación).');
-  return { v: 1, p, O, modelo, ciclo, totalDias, n, fases, semanas, porque, conEvento, cache: {} };
+  return { v: 1, p, O, modelo, ciclo, totalDias, n, fases, semanas, porque, conEvento, topada, cache: {} };
 }
 
 function asisSemanaDe(plan, iso) {
@@ -1338,6 +1405,7 @@ function asisSesionesSemana(plan, w, ctx) {
     for (let j = 0; j < nRes; j++) lista.push({ dep: d, tipo: tipos[j], min: asisR5(mins[j]) });
   });
   for (let j = 0; j < (cant.fuerza || 0); j++) lista.push({ dep: 'fuerza', tipo: 'fuerza', min: minF });
+  if (p.topes && w.tipo !== 'evento' && res.includes('carrera')) asisTopeCarrera(plan, w, lista, O, ctx);
   // transición (correr apenas se baja de la bici) en el día largo, en las fases cercanas a la carrera
   if (O.tri && res.includes('bici') && res.includes('carrera') && w.tipo === 'carga' && /Construcción|Específico|Volumen/.test(w.fase)) {
     lista.push({ dep: 'carrera', tipo: 'transicion', min: w.fase === 'Específico' ? 20 : 10, dia: largoDia, extra: true });
@@ -5248,6 +5316,9 @@ function asisAbrir(reemplazaId) {
   ASW.reemplaza = reemplazaId || null;
   ASW.p = prev ? JSON.parse(JSON.stringify(prev)) : { objetivo: null, eventoFecha: '', eventoNombre: '', nivel: null, horas: null, dias: [1, 3, 5, 6], diaLargo: 6, deportes: [], inicio: hoyISO() };
   if (prev) ASW.p.inicio = hoyISO() > prev.inicio ? hoyISO() : prev.inicio;
+  // 7-dic: plan con topes de subida y carga de partida real (se congela en el perfil para que el plan no cambie solo)
+  ASW.p.topes = 1;
+  try { ASW.p.base = asisBaseReal(informeContexto().sesiones, hoyISO()); } catch (e) { console.error(e); ASW.p.base = null; }
   ASW.paso = 0;
   document.getElementById('asisWiz').style.display = 'block';
   document.getElementById('formCicloCard').style.display = 'none';
