@@ -2647,7 +2647,7 @@ function recalcularCalorias() {
   if (!perfil.pesoKg || !edad || !perfil.sexo) {
     return { ok: false, motivo: 'Cargá peso, fecha de nacimiento y sexo en Perfil primero.' };
   }
-  const sesiones = leerSesionesCrudas();
+  const sesiones = leerSesionesCrudas().filter((s) => !(s._x && s._x.garmin));   // el gasto de lo importado de Garmin no se estima acá
   const registro = leerRegistroForma();
   let actualizadas = 0, sinPulso = 0, sinMatch = 0;
   sesiones.forEach((s) => {
@@ -3032,7 +3032,8 @@ function vo2PorPulso(ctx, fechaISO, deporte) {
 function vo2Contexto() {
   const perfil = leerPerfil();
   return {
-    sesiones: leerSesionesCrudas(), umbrales: leerUmbrales(), perfil, pesos: historialPesoCombinado(perfil),
+    sesiones: leerSesionesCrudas().filter((s) => !(s._x && s._x.garmin)),   // lo importado de Garmin no entra en las estimaciones de VO2 (como siempre)
+    umbrales: leerUmbrales(), perfil, pesos: historialPesoCombinado(perfil),
     hrv: leerHrvRegistro(), correrVmaTest: leerJsonLS('correr_vma_test', null), correrZonas: leerJsonLS('correr_zonas', null),
     correrMejores: leerJsonLS('correr_mejores_esfuerzos', []),
   };
@@ -3413,6 +3414,20 @@ function leerSesionesCrudas() {
       tss: s.tss || 0, id: s.id || null, pulsoMax: s.pulsoMax || null,
     });
   });
+  // Actividades importadas de Garmin (.fit/.tcx): el resumen vive en el registro compartido de Forma y la curva en IndexedDB
+  // (miplan_actividades). Si la misma salida la grabó una app dedicada (mismo deporte, arranque a menos de 15 min), manda la app.
+  const sinGarmin = out.slice();
+  leerRegistroForma().forEach((r) => {
+    if (!r || typeof r.id !== 'string' || r.id.indexOf('garmin_') !== 0 || !r.fecha || !r.deporte) return;
+    const ms = r.inicioMs > 0 ? r.inicioMs : null;
+    if (ms && sinGarmin.some((x) => x.deporte === r.deporte && x.horaInicio && Math.abs(new Date(x.fecha + 'T' + x.horaInicio + ':00').getTime() - ms) < 15 * 60000)) return;
+    out.push({
+      deporte: r.deporte, fecha: String(r.fecha).slice(0, 10), horaInicio: ms ? horaDeFecha(ms) : null,
+      duracionSeg: r.duracionSeg || 0, distanciaM: r.distanciaM || null, ritmoSegKm: r.ritmoSegKm || null, watts: r.watts || null,
+      pulso: r.pulso || null, tss: parseFloat(r.tss) || 0, id: r.id, pulsoMax: r.pulsoMax || null, cadencia: r.cadencia || null, elevM: r.elevM || null,
+      modo: 'Garmin', _x: { garmin: true, soloRegistro: true, detalle: !!r.detalle },
+    });
+  });
   return out;
 }
 
@@ -3435,6 +3450,103 @@ function parcialesPorKm(puntos) {
   }
   return out;
 }
+
+// ---- Detalle de una actividad importada de Garmin: resumen, gráficos, tiempo en zonas, vueltas y recorrido ----
+function actGrafico(t, v, o) {
+  o = o || {};
+  const W = 320, H = 92, pl = 34, pr = 6, pt = 8, pb = 16;
+  const sm = actSuavizar(v, o.ventana || 9);
+  const vals = sm.filter((x) => x != null && (!o.tope || x <= o.tope[1]) && (!o.tope || x >= o.tope[0]));
+  if (vals.length < 2 || t.length < 2) return '';
+  let lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+  if (o.min != null) lo = Math.min(lo, o.min);
+  if (hi - lo < 1e-9) { hi = lo + 1; }
+  const pad = (hi - lo) * 0.06; lo -= pad; hi += pad;
+  const tmax = t[t.length - 1] || 1;
+  const X = (x) => pl + (x / tmax) * (W - pl - pr);
+  const Y = (y) => { const f = (y - lo) / (hi - lo); return pt + (o.invertir ? f : 1 - f) * (H - pt - pb); };
+  let d = '', abierto = false;
+  for (let i = 0; i < sm.length; i++) {
+    const y = sm[i];
+    if (y == null || (o.tope && (y < o.tope[0] || y > o.tope[1]))) { abierto = false; continue; }
+    d += (abierto ? 'L' : 'M') + X(t[i]).toFixed(1) + ' ' + Y(y).toFixed(1); abierto = true;
+  }
+  const fmt = o.fmt || ((x) => Math.round(x));
+  const etqSup = fmt(o.invertir ? lo + pad : hi - pad), etqInf = fmt(o.invertir ? hi - pad : lo + pad);
+  return '<div style="margin-top:8px"><div class="hint" style="margin:0">' + o.titulo + '</div>' +
+    '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;background:#1a2530;border-radius:6px">' +
+    '<path d="' + d + '" fill="none" stroke="' + (o.color || '#e0a85a') + '" stroke-width="1.4" stroke-linejoin="round"/>' +
+    '<text x="2" y="' + (pt + 7) + '" fill="#9fb0bf" font-size="9">' + esc(etqSup) + '</text>' +
+    '<text x="2" y="' + (H - pb) + '" fill="#9fb0bf" font-size="9">' + esc(etqInf) + '</text>' +
+    '<text x="' + pl + '" y="' + (H - 3) + '" fill="#9fb0bf" font-size="9">0</text>' +
+    '<text x="' + (W - pr) + '" y="' + (H - 3) + '" fill="#9fb0bf" font-size="9" text-anchor="end">' + Math.round(tmax / 60) + ' min</text></svg></div>';
+}
+function actRutaSvg(lat, lon) {
+  const pts = []; for (let i = 0; i < lat.length; i++) if (lat[i] != null && lon[i] != null) pts.push([lon[i], lat[i]]);
+  if (pts.length < 5) return '';
+  const k = Math.cos(pts[0][1] * Math.PI / 180);
+  const xs = pts.map((p) => p[0] * k), ys = pts.map((p) => p[1]);
+  const x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs), y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+  const W = 320, H = 180, m = 8, esc2 = Math.min((W - 2 * m) / ((x1 - x0) || 1e-9), (H - 2 * m) / ((y1 - y0) || 1e-9));
+  const ox = (W - (x1 - x0) * esc2) / 2, oy = (H - (y1 - y0) * esc2) / 2;
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + (ox + (xs[i] - x0) * esc2).toFixed(1) + ' ' + (H - (oy + (ys[i] - y0) * esc2)).toFixed(1)).join('');
+  return '<div style="margin-top:8px"><div class="hint" style="margin:0">Recorrido</div><svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;background:#1a2530;border-radius:6px"><path d="' + d + '" fill="none" stroke="#6ec6a0" stroke-width="2" stroke-linejoin="round"/></svg></div>';
+}
+function htmlActividadDetalle(det) {
+  const r = det.resumen || {}, m = det.muestras, dep = det.deporte;
+  const esRitmo = dep === 'carrera' || dep === 'caminata';
+  const filas = [];
+  const fila = (k, v) => { if (v != null && v !== '') filas.push('<tr><td>' + k + '</td><td class="mono">' + v + '</td></tr>'); };
+  const ritmo = (ms) => (ms > 0 ? segARelojes(Math.round(1000 / ms)) + '/km' : null);
+  fila('Velocidad / ritmo medio', r.avgSpeedMs > 0 ? (esRitmo ? ritmo(r.avgSpeedMs) : (r.avgSpeedMs * 3.6).toFixed(1) + ' km/h') : null);
+  fila('Velocidad / ritmo máximo', r.maxSpeedMs > 0 ? (esRitmo ? ritmo(r.maxSpeedMs) : (r.maxSpeedMs * 3.6).toFixed(1) + ' km/h') : null);
+  fila('Potencia máx', r.maxPower ? Math.round(r.maxPower) + ' W' : null);
+  fila('Cadencia máx', r.cadMax ? Math.round(r.cadMax) : null);
+  fila('Desnivel −', r.descensoM != null ? Math.round(r.descensoM) + ' m' : null);
+  fila('Calorías (Garmin)', r.calorias != null ? Math.round(r.calorias) + ' kcal (incluye el gasto basal)' : null);
+  let html = filas.length ? '<table style="margin-top:6px"><tbody>' + filas.join('') + '</tbody></table>' : '';
+  if (m && m.t) {
+    if (m.hr) html += actGrafico(m.t, m.hr, { titulo: 'Pulso (lpm)', color: '#e0705a', ventana: 9 });
+    if (m.vel) {
+      if (esRitmo) html += actGrafico(m.t, m.vel.map((v) => (v > 0.5 ? 1000 / v : null)), { titulo: 'Ritmo (min/km, más rápido arriba)', color: '#6ec6a0', invertir: true, tope: [150, 720], ventana: 15, fmt: (x) => segARelojes(Math.round(x)) });
+      else html += actGrafico(m.t, m.vel.map((v) => (v != null ? v * 3.6 : null)), { titulo: 'Velocidad (km/h)', color: '#6ec6a0', ventana: 15, min: 0, fmt: (x) => x.toFixed(1) });
+    }
+    if (m.pot) html += actGrafico(m.t, m.pot, { titulo: 'Potencia (W)', color: '#c9a0ff', ventana: 15 });
+    if (m.cad) html += actGrafico(m.t, m.cad, { titulo: dep === 'bici' ? 'Cadencia (rpm)' : 'Cadencia (pasos/min o paladas/min)', color: '#8ab4f8', ventana: 15 });
+    if (m.alt) html += actGrafico(m.t, m.alt, { titulo: 'Altura (m)', color: '#d0b070', ventana: 9, fmt: (x) => Math.round(x) });
+    if (m.lat) html += actRutaSvg(m.lat, m.lon);
+    // tiempo en zonas de pulso (Friel sobre el pulso de umbral)
+    const u = leerUmbrales(), um = dep === 'carrera' ? u.pulsoUmbralCarrera : (dep === 'bici' ? u.pulsoUmbralBici : (dep === 'kayak' ? u.pulsoUmbralKayak : null));
+    const zs = m.hr && um > 0 ? actTiempoEnZonas(m, um, ZP_CORTES[dep === 'bici' ? 'bici' : 'carrera'].slice(0, 4)) : null;
+    if (zs) {
+      const tot = zs.reduce((a, b) => a + b, 0) || 1;
+      html += '<div class="hint" style="margin:8px 0 2px">Tiempo en zonas de pulso (umbral ' + um + ' lpm)</div>' + zs.map((sg, i) =>
+        '<div style="display:flex;align-items:center;gap:6px;font-size:0.76rem;margin:2px 0"><span style="width:124px;white-space:nowrap">Z' + (i + 1) + ' ' + ZP_NOMBRES[i + 1] + '</span>' +
+        '<span style="flex:1;background:#1a2530;border-radius:3px;height:10px"><span style="display:block;height:10px;border-radius:3px;background:#e0a85a;width:' + Math.round(100 * sg / tot) + '%"></span></span>' +
+        '<span class="mono" style="width:92px;text-align:right;white-space:nowrap">' + segARelojes(Math.round(sg)) + ' · ' + Math.round(100 * sg / tot) + '%</span></div>').join('');
+    } else if (m.hr) html += '<p class="hint" style="margin-top:8px">Cargá tu pulso de umbral en Datos → Umbrales para ver el tiempo en cada zona.</p>';
+  }
+  if (det.vueltas && det.vueltas.length > 1) {
+    html += '<details style="margin-top:8px"><summary style="cursor:pointer">Vueltas (' + det.vueltas.length + ')</summary><table style="margin-top:4px;font-size:0.78rem"><thead><tr><td>#</td><td>Tiempo</td><td>Dist.</td><td>' + (esRitmo ? 'Ritmo' : 'km/h') + '</td><td>Pulso</td></tr></thead><tbody>' +
+      det.vueltas.slice(0, 200).map((l) => '<tr><td>' + l.n + '</td><td class="mono">' + (l.durSeg ? segARelojes(Math.round(l.durSeg)) : '–') + '</td><td class="mono">' + (l.distM ? (l.distM / 1000).toFixed(2) : '–') + '</td><td class="mono">' +
+        (l.velProm > 0 ? (esRitmo ? segARelojes(Math.round(1000 / l.velProm)) : (l.velProm * 3.6).toFixed(1)) : '–') + '</td><td class="mono">' + (l.hrProm ? Math.round(l.hrProm) + (l.hrMax ? '/' + Math.round(l.hrMax) : '') : '–') + '</td></tr>').join('') + '</tbody></table></details>';
+  }
+  if (!html) html = '<p class="hint">Este archivo no trajo más datos que el resumen.</p>';
+  return html;
+}
+document.addEventListener('click', async (ev) => {
+  const b = ev.target.closest && ev.target.closest('.btnActDetalle');
+  if (!b) return;
+  const cont = b.parentNode.querySelector('.actDetalle');
+  if (!cont) return;
+  if (cont.dataset.abierto === '1') { cont.innerHTML = ''; cont.dataset.abierto = ''; b.textContent = '📈 Ver detalle de la actividad'; return; }
+  cont.innerHTML = '<p class="hint">Cargando…</p>';
+  try {
+    const det = await actLeerDetalle(b.dataset.id);
+    cont.innerHTML = det ? htmlActividadDetalle(det) : '<p class="hint">No encuentro el detalle de esta actividad en este teléfono (¿se importó en otro navegador?). Volvé a importar el archivo.</p>';
+    cont.dataset.abierto = '1'; b.textContent = '▲ Ocultar detalle';
+  } catch (e) { console.error(e); cont.innerHTML = '<p class="hint">⚠️ No pude leer el detalle: ' + esc(e && e.message ? e.message : e) + '</p>'; }
+});
 
 function htmlDetalleSesion(s) {
   const u = leerUmbrales();
@@ -3459,6 +3571,7 @@ function htmlDetalleSesion(s) {
   fila('IF (intensidad)', IF ? IF.toFixed(2) : null);
   let html = '<div class="sesionCard" style="margin-bottom:6px"><div class="estructura" style="font-size:0.85rem;font-weight:600">' + (DISC_LABEL[s.deporte] || s.deporte) + (s.modo ? ' · ' + s.modo : '') + '</div>' +
     '<table style="margin-top:4px"><tbody>' + filas.join('') + '</tbody></table>';
+  if (s._x && s._x.garmin && s._x.detalle) html += '<button class="btnActDetalle" data-id="' + esc(s.id) + '" style="margin-top:6px;width:100%">📈 Ver detalle de la actividad</button><div class="actDetalle" data-det="' + esc(s.id) + '"></div>';
   const parc = parcialesPorKm(s._puntos);
   if (parc.length) {
     html += '<details style="margin-top:6px"><summary style="cursor:pointer">Parciales por km</summary><table style="margin-top:4px"><tbody>' +
@@ -3473,7 +3586,9 @@ function htmlDetalleSesion(s) {
 // Coggan/TrainingPeaks (<150 se recupera hacia el día siguiente; 150–300 deja fatiga residual a
 // los 2 días; 300–450 sigue a los 2 días; >450 varios días). Se ajusta por tu forma (CTL/TSB),
 // la intensidad (IF) y el HRV reciente. Es una heurística, no una medición.
-function calcularRecuperacion(fechaISO) {
+// (se llamaba calcularRecuperacion/htmlRecuperacion, igual que las del Informe y la recuperación estimada, que se declaran más abajo y
+// pisaban a estas: el detalle de cualquier día con sesiones del Calendario fallaba con un error. Renombradas el 15-dic.)
+function calcularRecuperacionDia(fechaISO) {
   const ses = leerSesionesCrudas().filter((x) => x.fecha === fechaISO);
   if (!ses.length) return null;
   const tss = ses.reduce((a, x) => a + (x.tss || 0), 0);
@@ -3514,8 +3629,8 @@ function calcularRecuperacion(fechaISO) {
   return { tss, IF, horas: h, nivel, motivos, listo, sinHora: ses.some((x) => !x.horaInicio) };
 }
 
-function htmlRecuperacion(fechaISO) {
-  const r = calcularRecuperacion(fechaISO);
+function htmlRecuperacionDia(fechaISO) {
+  const r = calcularRecuperacionDia(fechaISO);
   if (!r) return '';
   const ahora = new Date();
   const ya = r.listo <= ahora;
@@ -3678,7 +3793,7 @@ function mostrarDetalleDia(iso, real, destinoId) {
     if (caloriasDia > 0) {
       html += '<p class="hint" style="margin-top:2px">🔥 ' + Math.round(caloriasDia) + ' kcal (gasto estimado, Keytel)</p>';
     }
-    html += htmlRecuperacion(iso);
+    html += htmlRecuperacionDia(iso);
   }
 
   const nut = nutricionDia(iso);
@@ -4585,97 +4700,154 @@ function dibujarGraficoForma(puntos, idxHoy) {
 
 /* ========================= IMPORTADOR DE ACTIVIDADES GARMIN (.fit) ========================= */
 
+
+// ===== INICIO ACTIVIDAD PURO =====
 const FIT_EPOCH_MS = Date.UTC(1989, 11, 31, 0, 0, 0); // época de FIT: 31/12/1989 UTC
 const MAPA_SPORT_FIT = { 1: 'carrera', 2: 'bici', 5: 'natacion', 15: 'kayak', 19: 'kayak' };
-
+// Lectura completa de una actividad de Garmin (.fit): resumen (mensaje session), vueltas (lap) y curva (record).
+// Respeta los campos de desarrollador (Connect IQ), los timestamps comprimidos, los arreglos y los valores "inválidos" de FIT.
+const FIT_INVALIDO = { 0: 0xFF, 1: 0x7F, 2: 0xFF, 0x83: 0x7FFF, 0x84: 0xFFFF, 0x85: 0x7FFFFFFF, 0x86: 0xFFFFFFFF, 0x0D: 0xFF, 0x0A: 0, 0x8B: 0, 0x8C: 0 };
 function leerCampoFit(dv, offset, size, baseType, littleEndian) {
-  const signed = baseType === 1 || baseType === 131 || baseType === 133; // sint8 / sint16 / sint32
-  if (size === 1) return signed ? dv.getInt8(offset) : dv.getUint8(offset);
-  if (size === 2) return signed ? dv.getInt16(offset, littleEndian) : dv.getUint16(offset, littleEndian);
-  if (size === 4) return signed ? dv.getInt32(offset, littleEndian) : dv.getUint32(offset, littleEndian);
-  return null; // strings u otros tamaños: no los necesitamos para el mensaje "session"
+  const bt = baseType & 0xFF;
+  const tam = { 0: 1, 1: 1, 2: 1, 0x83: 2, 0x84: 2, 0x85: 4, 0x86: 4, 0x0A: 1, 0x8B: 2, 0x8C: 4, 0x0D: 1 }[bt];
+  if (!tam || size !== tam) return null;                      // strings, flotantes y arreglos: no los necesitamos
+  let v;
+  if (tam === 1) v = (bt === 1) ? dv.getInt8(offset) : dv.getUint8(offset);
+  else if (tam === 2) v = (bt === 0x83) ? dv.getInt16(offset, littleEndian) : dv.getUint16(offset, littleEndian);
+  else v = (bt === 0x85) ? dv.getInt32(offset, littleEndian) : dv.getUint32(offset, littleEndian);
+  return v === FIT_INVALIDO[bt] ? null : v;
 }
-
-// Recorre el archivo .fit y devuelve los campos crudos de cada mensaje "session" (global mesg num 18)
-// — es el mensaje resumen de una actividad completa: fecha, duración, distancia, promedios.
-// No procesamos "record" (muestra por muestra) porque no lo necesitamos para el TSS.
-function parsearSesionesFit(buffer) {
+// Devuelve { session: [campos], lap: [campos], record: [campos] }; cada "campos" es { numeroDeCampo: valor } y trae `_ts` (segundos FIT)
+function parsearActividadFit(buffer) {
   const dv = new DataView(buffer);
   const headerSize = dv.getUint8(0);
   const dataSize = dv.getUint32(4, true);
-  const finDatos = headerSize + dataSize;
+  const finDatos = Math.min(headerSize + dataSize, dv.byteLength);
   let offset = headerSize;
-  const definiciones = {};
-  const sesiones = [];
-
+  const defs = {}, out = { session: [], lap: [], record: [] };
+  let ultimoTs = null;
+  const NOMBRE = { 18: 'session', 19: 'lap', 20: 'record' };
+  try {
   while (offset < finDatos) {
-    const recordHeader = dv.getUint8(offset); offset += 1;
-
-    if (recordHeader & 0x80) {
-      // header de timestamp comprimido (usado típicamente en mensajes "record" de alta frecuencia).
-      // Es un mensaje de DATOS para un localType de 2 bits — hay que saltar su payload para no desalinear la lectura.
-      const localType = (recordHeader >> 5) & 0x03;
-      const def = definiciones[localType];
-      if (!def) break;
-      offset += def.mesgLength;
+    const h = dv.getUint8(offset); offset += 1;
+    let localType, compOff = null;
+    if (h & 0x80) { localType = (h >> 5) & 0x03; compOff = h & 0x1F; }
+    else if (h & 0x40) {
+      localType = h & 0x0F;
+      const tieneDev = (h & 0x20) !== 0;
+      offset += 1;                                                   // reservado
+      const le = dv.getUint8(offset) === 0; offset += 1;
+      const global = dv.getUint16(offset, le); offset += 2;
+      const n = dv.getUint8(offset); offset += 1;
+      const fields = []; let largo = 0;
+      for (let i = 0; i < n; i++) { fields.push({ num: dv.getUint8(offset), size: dv.getUint8(offset + 1), bt: dv.getUint8(offset + 2) }); largo += dv.getUint8(offset + 1); offset += 3; }
+      if (tieneDev) { const nd = dv.getUint8(offset); offset += 1; for (let i = 0; i < nd; i++) { largo += dv.getUint8(offset + 1); offset += 3; } }
+      defs[localType] = { global, fields, le, largo };
       continue;
-    }
-
-    const esDefinicion = (recordHeader & 0x40) !== 0;
-    const localType = recordHeader & 0x0F;
-
-    if (esDefinicion) {
-      offset += 1; // reservado
-      const littleEndian = dv.getUint8(offset) === 0; offset += 1;
-      const globalMesgNum = dv.getUint16(offset, littleEndian); offset += 2;
-      const numFields = dv.getUint8(offset); offset += 1;
-      const fields = [];
-      let mesgLength = 0;
-      for (let i = 0; i < numFields; i++) {
-        const defNum = dv.getUint8(offset); offset += 1;
-        const size = dv.getUint8(offset); offset += 1;
-        const baseType = dv.getUint8(offset); offset += 1;
-        fields.push({ defNum, size, baseType });
-        mesgLength += size;
+    } else localType = h & 0x0F;
+    const def = defs[localType];
+    if (!def) break;
+    const nombre = NOMBRE[def.global];
+    if (nombre) {
+      const campos = {}; let sub = offset;
+      def.fields.forEach((f) => { const v = leerCampoFit(dv, sub, f.size, f.bt, def.le); if (v != null) campos[f.num] = v; sub += f.size; });
+      if (campos[253] != null) ultimoTs = campos[253];
+      else if (compOff != null && ultimoTs != null) {
+        let ts = (ultimoTs - (ultimoTs & 0x1F)) + compOff;
+        if (compOff < (ultimoTs & 0x1F)) ts += 32;
+        campos[253] = ts; ultimoTs = ts;
       }
-      definiciones[localType] = { globalMesgNum, fields, littleEndian, mesgLength };
-    } else {
-      const def = definiciones[localType];
-      if (!def) break;
-      if (def.globalMesgNum === 18) {
-        const valores = {};
-        let sub = offset;
-        def.fields.forEach((f) => {
-          valores[f.defNum] = leerCampoFit(dv, sub, f.size, f.baseType, def.littleEndian);
-          sub += f.size;
-        });
-        sesiones.push(valores);
-      }
-      offset += def.mesgLength;
+      campos._ts = campos[253] != null ? campos[253] : null;
+      out[nombre].push(campos);
+    } else if (compOff != null && ultimoTs != null) {
+      // mensaje de otro tipo con timestamp comprimido: solo actualiza el reloj
+      let ts = (ultimoTs - (ultimoTs & 0x1F)) + compOff; if (compOff < (ultimoTs & 0x1F)) ts += 32; ultimoTs = ts;
     }
+    offset += def.largo;
   }
-  return sesiones;
+  } catch (e) { if (!(e instanceof RangeError)) throw e; }   // archivo cortado: se devuelve lo que se alcanzó a leer
+  return out;
 }
-
-// Números de campo del mensaje "session" en el SDK de FIT: 2=start_time, 5=sport, 7=total_elapsed_time,
-// 8=total_timer_time, 9=total_distance, 14=avg_speed, 16=avg_heart_rate, 20=avg_power.
-function construirResumenSesionFit(campos, nombreArchivo) {
-  const startTimeRaw = campos[2];
-  const fechaMs = startTimeRaw != null ? FIT_EPOCH_MS + startTimeRaw * 1000 : null;
-  const totalTimerRaw = campos[8] != null ? campos[8] : campos[7];
-  return {
-    idFuente: startTimeRaw,
-    fecha: fechaMs ? new Date(fechaMs).toISOString().slice(0, 10) : null,
-    disciplinaSugerida: MAPA_SPORT_FIT[campos[5]] || null,
-    sportCrudo: campos[5],
-    duracionSeg: totalTimerRaw != null ? totalTimerRaw / 1000 : null,
-    distM: campos[9] != null ? campos[9] / 100 : null,
-    avgHr: campos[16] != null ? campos[16] : null,
-    avgSpeedMs: campos[14] != null ? campos[14] / 1000 : null,
-    avgPower: campos[20] != null ? campos[20] : null,
-    archivo: nombreArchivo,
-  };
+const FIT_SEMI = 180 / 2147483648;
+const ACT_MAX_PUNTOS = 4000;
+// Reduce una curva a como mucho `max` puntos (toma uno de cada N: alcanza para graficar)
+function actDecimar(n, max) { if (n <= max) return 1; return Math.ceil(n / max); }
+// Arma las actividades de un archivo: una por cada mensaje session (los triatlones multideporte traen varios)
+function actividadesDeFit(crudo, nombreArchivo, fechaLocalDeMs) {
+  const ses = crudo.session.length ? crudo.session : [];
+  return ses.map((c, idx) => {
+    const startRaw = c[2] != null ? c[2] : null;
+    const inicioMs = startRaw != null ? FIT_EPOCH_MS + startRaw * 1000 : null;
+    const durTimer = c[8] != null ? c[8] / 1000 : (c[7] != null ? c[7] / 1000 : null);
+    const durTrans = c[7] != null ? c[7] / 1000 : durTimer;
+    // con varias sesiones (triatlón), cada muestra es de la sesión que empezó más recientemente antes de ella
+    const inicios = ses.map((x) => x[2]).filter((x) => x != null).sort((x, y) => x - y);
+    const sigInicio = inicios.find((x) => startRaw != null && x > startRaw);
+    const enRango = (ts) => ses.length === 1 || (startRaw != null && ts != null && (idx === 0 || inicios[0] == null ? ts < (sigInicio == null ? Infinity : sigInicio) : (ts >= startRaw && ts < (sigInicio == null ? Infinity : sigInicio))));
+    const recs = crudo.record.filter((x) => enRango(x._ts)).filter((r) => r._ts != null).sort((x, y) => x._ts - y._ts);
+    const laps = crudo.lap.filter((l) => enRango(l[2] != null ? l[2] : l._ts));
+    const t0 = startRaw != null ? startRaw : (recs.length ? recs[0]._ts : 0);
+    const paso = actDecimar(recs.length, ACT_MAX_PUNTOS);
+    const m = { t: [], hr: [], vel: [], alt: [], cad: [], pot: [], dist: [], lat: [], lon: [] };
+    let hayGps = false;
+    for (let i = 0; i < recs.length; i += paso) {
+      const r = recs[i];
+      const vel = r[73] != null ? r[73] / 1000 : (r[6] != null ? r[6] / 1000 : null);
+      const alt = r[78] != null ? r[78] / 5 - 500 : (r[2] != null ? r[2] / 5 - 500 : null);
+      m.t.push(r._ts - t0); m.hr.push(r[3] != null ? r[3] : null); m.vel.push(vel != null ? Math.round(vel * 1000) / 1000 : null);
+      m.alt.push(alt != null ? Math.round(alt * 10) / 10 : null); m.cad.push(r[4] != null ? r[4] : null); m.pot.push(r[7] != null ? r[7] : null);
+      m.dist.push(r[5] != null ? Math.round(r[5]) / 100 : null);
+      const la = r[0] != null ? r[0] : null, lo = r[1] != null ? r[1] : null;
+      if (la != null && lo != null) { hayGps = true; m.lat.push(Math.round(la * FIT_SEMI * 1e5) / 1e5); m.lon.push(Math.round(lo * FIT_SEMI * 1e5) / 1e5); } else { m.lat.push(null); m.lon.push(null); }
+    }
+    if (!hayGps) { delete m.lat; delete m.lon; }
+    ['hr', 'vel', 'alt', 'cad', 'pot', 'dist'].forEach((k) => { if (m[k].every((v) => v == null)) delete m[k]; });
+    const velProm = c[124] != null ? c[124] / 1000 : (c[14] != null ? c[14] / 1000 : null);
+    const velMax = c[125] != null ? c[125] / 1000 : (c[15] != null ? c[15] / 1000 : null);
+    const vueltas = laps.map((l, i) => ({
+      n: i + 1, durSeg: l[8] != null ? l[8] / 1000 : (l[7] != null ? l[7] / 1000 : null), distM: l[9] != null ? l[9] / 100 : null,
+      velProm: l[13] != null ? l[13] / 1000 : null, hrProm: l[15] != null ? l[15] : null, hrMax: l[16] != null ? l[16] : null,
+      cadProm: l[17] != null ? l[17] : null, potProm: l[19] != null ? l[19] : null, ascensoM: l[21] != null ? l[21] : null,
+    }));
+    return {
+      idFuente: startRaw != null ? startRaw + (idx ? '_' + (idx + 1) : '') : null,
+      inicioMs, fecha: inicioMs != null ? fechaLocalDeMs(inicioMs) : null,
+      disciplinaSugerida: MAPA_SPORT_FIT[c[5]] || null, sportCrudo: c[5],
+      duracionSeg: durTimer, distM: c[9] != null ? c[9] / 100 : null,
+      avgHr: c[16] != null ? c[16] : null, maxHr: c[17] != null ? c[17] : null,
+      avgSpeedMs: velProm, maxSpeedMs: velMax,
+      avgPower: c[20] != null ? c[20] : null, maxPower: c[21] != null ? c[21] : null,
+      cadProm: c[18] != null ? c[18] : null, cadMax: c[19] != null ? c[19] : null,
+      ascensoM: c[22] != null ? c[22] : null, descensoM: c[23] != null ? c[23] : null, calorias: c[11] != null ? c[11] : null,
+      vueltas, muestras: m.t.length >= 2 ? m : null, archivo: nombreArchivo, origen: 'fit',
+    };
+  });
 }
+// Tiempo en cada zona de pulso (seg), por muestra. Z1 es todo lo que queda por debajo del corte de Z2. Devuelve null si no hay pulso o umbral.
+function actTiempoEnZonas(m, umbral, cortes) {
+  if (!m || !m.hr || !m.t || !(umbral > 0)) return null;
+  const seg = [0, 0, 0, 0, 0];
+  for (let i = 0; i < m.t.length; i++) {
+    const h = m.hr[i]; if (!(h > 0)) continue;
+    const dt = i + 1 < m.t.length ? m.t[i + 1] - m.t[i] : (i > 0 ? m.t[i] - m.t[i - 1] : 1);
+    if (!(dt > 0) || dt > 30) continue;                         // saltos largos (pausas): no cuentan
+    const r = h / umbral;
+    const z = r < cortes[0] ? 0 : r < cortes[1] ? 1 : r < cortes[2] ? 2 : r < cortes[3] ? 3 : 4;
+    seg[z] += dt;
+  }
+  return seg;
+}
+// Suaviza una curva con promedio móvil centrado de `ventana` puntos, saltando los nulos
+function actSuavizar(v, ventana) {
+  const out = new Array(v.length), h = Math.floor(ventana / 2);
+  for (let i = 0; i < v.length; i++) {
+    let sum = 0, n = 0;
+    for (let j = Math.max(0, i - h); j <= Math.min(v.length - 1, i + h); j++) if (v[j] != null) { sum += v[j]; n++; }
+    out[i] = n ? sum / n : null;
+  }
+  return out;
+}
+// ===== FIN ACTIVIDAD PURO =====
 
 /* ========================= IMPORTADOR GARMIN (.tcx) ========================= */
 // TCX es XML — mucho más simple que el binario FIT, se lee con el DOMParser nativo del navegador.
@@ -4699,49 +4871,75 @@ function buscarPorNombreLocal(el, nombreLocal) {
 function parsearSesionesTcx(texto, nombreArchivo) {
   const xml = new DOMParser().parseFromString(texto, 'application/xml');
   if (xml.getElementsByTagName('parsererror').length) throw new Error('XML inválido');
-
-  const actividades = Array.from(xml.getElementsByTagName('Activity'));
+  const num = (el, tag) => { const v = el ? parseFloat(textoDeHijo(el, tag)) : NaN; return isNaN(v) ? null : v; };
+  const local = (el, nombre) => { const x = buscarPorNombreLocal(el, nombre); const v = x ? parseFloat(x.textContent) : NaN; return isNaN(v) ? null : v; };
   const resumenes = [];
 
-  actividades.forEach((act) => {
+  Array.from(xml.getElementsByTagName('Activity')).forEach((act) => {
     const sport = act.getAttribute('Sport') || '';
     const idTexto = textoDeHijo(act, 'Id');
     if (!idTexto) return;
-    const fechaMs = new Date(idTexto).getTime();
-    if (isNaN(fechaMs)) return;
+    const inicioMs = new Date(idTexto).getTime();
+    if (isNaN(inicioMs)) return;
 
-    const laps = Array.from(act.getElementsByTagName('Lap'));
-    let duracionSeg = 0, distM = 0;
-    let sumaHrPond = 0, pondHr = 0, sumaWattsPond = 0, pondWatts = 0;
-
-    laps.forEach((lap) => {
-      const tt = parseFloat(textoDeHijo(lap, 'TotalTimeSeconds')) || 0;
-      const dm = parseFloat(textoDeHijo(lap, 'DistanceMeters')) || 0;
-      duracionSeg += tt;
-      distM += dm;
-
-      const hrEl = lap.getElementsByTagName('AverageHeartRateBpm')[0];
-      const hrVal = hrEl ? parseFloat(textoDeHijo(hrEl, 'Value')) : null;
-      if (hrVal) { sumaHrPond += hrVal * tt; pondHr += tt; }
-
-      // potencia promedio del lap: extensión no estándar (Garmin la llama AvgWatts dentro de
-      // Extensions/LX) — no todos los .tcx la traen, queda null si no está.
-      const avgWattsEl = buscarPorNombreLocal(lap, 'AvgWatts');
-      const wattsVal = avgWattsEl ? parseFloat(avgWattsEl.textContent) : null;
-      if (wattsVal) { sumaWattsPond += wattsVal * tt; pondWatts += tt; }
+    let duracionSeg = 0, distM = 0, sumaHr = 0, pondHr = 0, sumaW = 0, pondW = 0, sumaCad = 0, pondCad = 0;
+    let maxHr = null, maxW = null, maxCad = null, maxVel = null, cal = 0, hayCal = false;
+    const vueltas = [];
+    Array.from(act.getElementsByTagName('Lap')).forEach((lap, i) => {
+      const tt = num(lap, 'TotalTimeSeconds') || 0, dm = num(lap, 'DistanceMeters') || 0;
+      duracionSeg += tt; distM += dm;
+      const hrEl = lap.getElementsByTagName('AverageHeartRateBpm')[0], hrMaxEl = lap.getElementsByTagName('MaximumHeartRateBpm')[0];
+      const hrVal = hrEl ? num(hrEl, 'Value') : null, hrMx = hrMaxEl ? num(hrMaxEl, 'Value') : null;
+      if (hrVal) { sumaHr += hrVal * tt; pondHr += tt; }
+      if (hrMx != null && (maxHr == null || hrMx > maxHr)) maxHr = hrMx;
+      // la potencia, la cadencia de carrera y la velocidad vienen en las extensiones de Garmin (los prefijos de namespace varían)
+      const w = local(lap, 'AvgWatts'); if (w) { sumaW += w * tt; pondW += tt; }
+      const wMx = local(lap, 'MaxWatts'); if (wMx != null && (maxW == null || wMx > maxW)) maxW = wMx;
+      let cd = local(lap, 'AvgRunCadence'); if (cd == null) cd = num(lap, 'Cadence');
+      if (cd) { sumaCad += cd * tt; pondCad += tt; }
+      const vMx = num(lap, 'MaximumSpeed'); if (vMx != null && (maxVel == null || vMx > maxVel)) maxVel = vMx;
+      const c = num(lap, 'Calories'); if (c != null) { cal += c; hayCal = true; }
+      vueltas.push({ n: i + 1, durSeg: tt || null, distM: dm || null, velProm: tt ? dm / tt : null, hrProm: hrVal, hrMax: hrMx, cadProm: cd, potProm: w });
     });
 
+    // curva: cada Trackpoint
+    const tps = Array.from(act.getElementsByTagName('Trackpoint'));
+    const paso = actDecimar(tps.length, ACT_MAX_PUNTOS);
+    const m = { t: [], hr: [], vel: [], alt: [], cad: [], pot: [], dist: [], lat: [], lon: [] };
+    let hayGps = false, ascenso = 0, altPrev = null, hayAlt = false, velAnt = null, tAnt = null, dAnt = null;
+    for (let i = 0; i < tps.length; i += paso) {
+      const tp = tps[i], tms = new Date(textoDeHijo(tp, 'Time')).getTime();
+      if (isNaN(tms)) continue;
+      const d = num(tp, 'DistanceMeters'), hrE = tp.getElementsByTagName('HeartRateBpm')[0];
+      let vel = local(tp, 'Speed');
+      if (vel == null && d != null && dAnt != null && tAnt != null && tms > tAnt) vel = (d - dAnt) / ((tms - tAnt) / 1000);   // sin velocidad en el archivo: se deduce de la distancia
+      const alt = num(tp, 'AltitudeMeters'); if (alt != null) hayAlt = true;
+      const pos = tp.getElementsByTagName('Position')[0];
+      const la = pos ? num(pos, 'LatitudeDegrees') : null, lo = pos ? num(pos, 'LongitudeDegrees') : null;
+      m.t.push(Math.round((tms - inicioMs) / 1000)); m.hr.push(hrE ? num(hrE, 'Value') : null);
+      m.vel.push(vel != null ? Math.round(vel * 1000) / 1000 : null); m.alt.push(alt);
+      let cd = local(tp, 'RunCadence'); if (cd == null) cd = num(tp, 'Cadence'); m.cad.push(cd);
+      m.pot.push(local(tp, 'Watts')); m.dist.push(d);
+      if (la != null && lo != null) { hayGps = true; m.lat.push(la); m.lon.push(lo); } else { m.lat.push(null); m.lon.push(null); }
+      if (d != null) { dAnt = d; tAnt = tms; }
+    }
+    // el desnivel acumulado se calcula con la curva suavizada, para que el ruido del altímetro no lo infle
+    if (hayAlt) {
+      const sm = actSuavizar(m.alt, 5);
+      sm.forEach((v) => { if (v != null) { if (altPrev != null && v > altPrev) ascenso += v - altPrev; altPrev = v; } });
+    }
+    if (!hayGps) { delete m.lat; delete m.lon; }
+    ['hr', 'vel', 'alt', 'cad', 'pot', 'dist'].forEach((k) => { if (m[k].every((v) => v == null)) delete m[k]; });
     resumenes.push({
-      idFuente: 'tcx_' + idTexto,
-      fecha: fechaLocalISO(fechaMs),
-      disciplinaSugerida: MAPA_SPORT_TCX[sport] || null,
-      sportCrudo: sport,
-      duracionSeg: duracionSeg || null,
-      distM: distM || null,
-      avgHr: pondHr ? Math.round(sumaHrPond / pondHr) : null,
-      avgSpeedMs: duracionSeg ? distM / duracionSeg : null,
-      avgPower: pondWatts ? Math.round(sumaWattsPond / pondWatts) : null,
-      archivo: nombreArchivo,
+      idFuente: 'tcx_' + idTexto, inicioMs, fecha: fechaLocalISO(inicioMs),
+      disciplinaSugerida: MAPA_SPORT_TCX[sport] || null, sportCrudo: sport,
+      duracionSeg: duracionSeg || null, distM: distM || null,
+      avgHr: pondHr ? Math.round(sumaHr / pondHr) : null, maxHr,
+      avgSpeedMs: duracionSeg ? distM / duracionSeg : null, maxSpeedMs: maxVel,
+      avgPower: pondW ? Math.round(sumaW / pondW) : null, maxPower: maxW,
+      cadProm: pondCad ? Math.round(sumaCad / pondCad) : null, cadMax: maxCad,
+      ascensoM: hayAlt ? Math.round(ascenso) : null, descensoM: null, calorias: hayCal ? cal : null,
+      vueltas, muestras: m.t.length >= 2 ? m : null, archivo: nombreArchivo, origen: 'tcx',
     });
   });
   return resumenes;
@@ -4787,10 +4985,8 @@ document.getElementById('btnProcesarFit').addEventListener('click', async () => 
         resumenes.forEach((r) => { if (r.idFuente != null && r.fecha) sesionesFitPendientes.push(r); });
       } else {
         const buffer = await archivo.arrayBuffer();
-        const crudas = parsearSesionesFit(buffer);
-        crudas.forEach((campos) => {
-          const resumen = construirResumenSesionFit(campos, archivo.name);
-          if (resumen.idFuente != null && resumen.fecha) sesionesFitPendientes.push(resumen);
+        actividadesDeFit(parsearActividadFit(buffer), archivo.name, fechaLocalISO).forEach((resumen) => {
+          if (resumen.idFuente != null && resumen.fecha) sesionesFitPendientes.push(resumen);   // el id sigue siendo el de siempre (garmin_<inicio>): reimportar no duplica
         });
       }
     } catch (e) {
@@ -4838,9 +5034,39 @@ function renderPreviewFit() {
   confirmarRow.style.display = 'block';
 }
 
-document.getElementById('btnConfirmarFit').addEventListener('click', () => {
+// ---- Detalle de las actividades importadas: base propia en IndexedDB (las curvas no entran en localStorage) ----
+const ACT_DB = 'miplan_actividades', ACT_STORE = 'actividades';
+function actAbrirDb() {
+  return new Promise((ok, mal) => {
+    let rq;
+    try { rq = indexedDB.open(ACT_DB, 1); } catch (e) { mal(e); return; }
+    rq.onupgradeneeded = () => { if (!rq.result.objectStoreNames.contains(ACT_STORE)) rq.result.createObjectStore(ACT_STORE, { keyPath: 'id' }); };
+    rq.onsuccess = () => ok(rq.result);
+    rq.onerror = () => mal(rq.error || new Error('no pude abrir la base'));
+    rq.onblocked = () => mal(new Error('la base está bloqueada por otra pestaña'));
+  });
+}
+function actGuardarDetalle(det) {
+  return actAbrirDb().then((db) => new Promise((ok, mal) => {
+    const tx = db.transaction(ACT_STORE, 'readwrite');
+    tx.objectStore(ACT_STORE).put(det);
+    tx.oncomplete = () => { db.close(); ok(); };
+    tx.onerror = () => { db.close(); mal(tx.error || new Error('no se pudo guardar')); };
+    tx.onabort = () => { db.close(); mal(tx.error || new Error('guardado cancelado')); };
+  }));
+}
+function actLeerDetalle(id) {
+  return actAbrirDb().then((db) => new Promise((ok, mal) => {
+    const rq = db.transaction(ACT_STORE, 'readonly').objectStore(ACT_STORE).get(id);
+    rq.onsuccess = () => { db.close(); ok(rq.result || null); };
+    rq.onerror = () => { db.close(); mal(rq.error); };
+  }));
+}
+
+document.getElementById('btnConfirmarFit').addEventListener('click', async () => {
   const registro = leerRegistroForma();
   let importadas = 0, sinDisciplina = 0, sinTss = 0;
+  const aGuardar = [];
   sesionesFitPendientes.forEach((s) => {
     const disciplina = s.disciplinaEditada || s.disciplinaSugerida;
     if (!disciplina) { sinDisciplina++; return; }
@@ -4852,14 +5078,36 @@ document.getElementById('btnConfirmarFit').addEventListener('click', () => {
     // duración y distancia: las usa el Informe del período (horas y km de natación y de lo importado de Garmin)
     if (s.duracionSeg > 0) entrada.duracionSeg = Math.round(s.duracionSeg);
     if (s.distM > 0) entrada.distanciaM = Math.round(s.distM);
+    // resumen ampliado (liviano): el Calendario y el Informe lo muestran. La curva completa va aparte, a IndexedDB.
+    // No se escribe `calorias` acá: Nutrición lee ese campo como gasto estimado y el de Garmin incluye el metabolismo basal.
+    if (s.inicioMs) entrada.inicioMs = s.inicioMs;
+    if (s.avgHr) entrada.pulso = Math.round(s.avgHr);
+    if (s.maxHr) entrada.pulsoMax = Math.round(s.maxHr);
+    if (s.avgPower) entrada.watts = Math.round(s.avgPower);
+    if (s.cadProm) entrada.cadencia = Math.round(s.cadProm);
+    if (s.ascensoM != null) entrada.elevM = Math.round(s.ascensoM);
+    if (s.avgSpeedMs > 0 && s.duracionSeg > 0 && (disciplina === 'carrera' || disciplina === 'caminata')) entrada.ritmoSegKm = Math.round(1000 / s.avgSpeedMs);
+    entrada.detalle = !!s.muestras || (s.vueltas && s.vueltas.length > 0);
     if (idx !== -1) registro[idx] = Object.assign({}, registro[idx], entrada); else registro.push(entrada);
+    aGuardar.push({ id, fecha: s.fecha, deporte: disciplina, inicioMs: s.inicioMs || null, origen: s.origen, archivo: s.archivo,
+      resumen: { duracionSeg: s.duracionSeg, distM: s.distM, avgHr: s.avgHr, maxHr: s.maxHr, avgSpeedMs: s.avgSpeedMs, maxSpeedMs: s.maxSpeedMs,
+        avgPower: s.avgPower, maxPower: s.maxPower, cadProm: s.cadProm, cadMax: s.cadMax, ascensoM: s.ascensoM, descensoM: s.descensoM, calorias: s.calorias, tss },
+      vueltas: s.vueltas || [], muestras: s.muestras || null, v: 1 });
     importadas++;
   });
-  localStorage.setItem(LS_REGISTRO_FORMA, JSON.stringify(registro));
+  try { localStorage.setItem(LS_REGISTRO_FORMA, JSON.stringify(registro)); }
+  catch (e) { document.getElementById('fitResultado').textContent = '⚠️ No se pudo guardar: el almacenamiento del navegador está lleno (' + e.message + '). No se importó nada; liberá espacio y probá de nuevo.'; return; }
+  // la curva: si no se puede guardar se avisa (el resumen ya quedó en el registro)
+  let sinDetalle = 0, errorDetalle = '';
+  for (const d of aGuardar) {
+    if (!d.muestras && !d.vueltas.length) continue;
+    try { await actGuardarDetalle(d); } catch (e) { sinDetalle++; errorDetalle = e && e.message ? e.message : String(e); console.error('detalle actividad', e); }
+  }
   const avisos = [];
   if (sinDisciplina) avisos.push(sinDisciplina + ' sin disciplina asignada');
   if (sinTss) avisos.push(sinTss + ' sin TSS calculable (revisá Umbrales en Datos)');
-  document.getElementById('fitResultado').textContent = 'Importadas ' + importadas + ' sesiones.' + (avisos.length ? ' Quedaron afuera: ' + avisos.join(', ') + '.' : '');
+  document.getElementById('fitResultado').textContent = 'Importadas ' + importadas + ' sesiones.' + (avisos.length ? ' Quedaron afuera: ' + avisos.join(', ') + '.' : '') +
+    (sinDetalle ? ' ⚠️ ' + sinDetalle + ' sin su curva de detalle (' + errorDetalle + '): el resumen quedó guardado, probá importarla de nuevo.' : '');
   sesionesFitPendientes = [];
   document.getElementById('fitPreview').innerHTML = '';
   document.getElementById('fitConfirmarRow').style.display = 'none';
@@ -6374,7 +6622,7 @@ function informeContexto() {
     if (!sinApp && id.indexOf('garmin_') !== 0) return;       // lo demás puede ser un "fantasma" de una sesión ya borrada
     sesiones.push({
       deporte: r.deporte, fecha: String(r.fecha).slice(0, 10), horaInicio: null, duracionSeg: r.duracionSeg || 0, distanciaM: r.distanciaM || null,
-      ritmoSegKm: null, watts: null, pulso: null, tss: parseFloat(r.tss) || 0, id: r.id, pulsoMax: null, _x: { soloRegistro: true },
+      ritmoSegKm: r.ritmoSegKm || null, watts: r.watts || null, pulso: r.pulso || null, tss: parseFloat(r.tss) || 0, id: r.id, pulsoMax: r.pulsoMax || null, _x: { soloRegistro: true },
     });
   });
   return Object.assign(vo, {
