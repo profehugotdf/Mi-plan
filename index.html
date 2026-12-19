@@ -365,6 +365,7 @@
     <div class="tab active" data-tab="hoy">Plan de hoy</div>
     <div class="tab" data-tab="calendario">Calendario</div>
     <div class="tab" data-tab="minimos">Mínimos</div>
+    <div class="tab" data-tab="logros">Logros</div>
     <div class="tab" data-tab="ciclo">Ciclo</div>
     <div class="tab" data-tab="grafico">Gráfico</div>
     <div class="tab" data-tab="datos">Datos</div>
@@ -970,6 +971,15 @@
       </details>
     </div>
   </section>
+  <section class="panel" id="panel-logros">
+    <div class="card" style="padding:12px">
+      <h3>Logros</h3>
+      <p class="hint" style="margin-bottom:6px">Dos formas de progresar: <b>eficacia</b> (lograr lo que te propusiste: cumplir, sostener, superar marcas) y <b>eficiencia</b> (lograrlo con menos costo: más ritmo o potencia por cada latido, menos desgaste en las salidas largas, intensidad bien repartida). Sale de lo que ya cargaste en las apps o importaste de Garmin; no hay que anotar nada.</p>
+      <label style="display:flex;gap:8px;align-items:center;font-size:0.85rem"><input type="checkbox" id="lgActivo"> Mostrar los logros (si no te motiva, apagalo)</label>
+    </div>
+    <div id="lgContenido"></div>
+  </section>
+
   <section class="panel" id="panel-informe">
     <div class="card" style="padding:12px">
       <h3>Informe del período</h3>
@@ -1971,6 +1981,7 @@ document.querySelectorAll('.tab').forEach((tab) => {
     if (tab.dataset.tab === 'hoy') renderHoy();
     if (tab.dataset.tab === 'calendario') renderCalendario();
     if (tab.dataset.tab === 'minimos') renderMinimos();
+    if (tab.dataset.tab === 'logros') renderLogros();
     if (tab.dataset.tab === 'datos') renderVo2Max();
     if (tab.dataset.tab === 'informe') renderInforme();
     if (tab.dataset.tab === 'grafico') { renderPanorama(); renderGraficoCiclo(); renderProyeccionForma(); renderVolumen(); }
@@ -3425,7 +3436,7 @@ function leerSesionesCrudas() {
       deporte: r.deporte, fecha: String(r.fecha).slice(0, 10), horaInicio: ms ? horaDeFecha(ms) : null,
       duracionSeg: r.duracionSeg || 0, distanciaM: r.distanciaM || null, ritmoSegKm: r.ritmoSegKm || null, watts: r.watts || null,
       pulso: r.pulso || null, tss: parseFloat(r.tss) || 0, id: r.id, pulsoMax: r.pulsoMax || null, cadencia: r.cadencia || null, elevM: r.elevM || null,
-      modo: 'Garmin', _x: { garmin: true, soloRegistro: true, detalle: !!r.detalle },
+      modo: 'Garmin', marcas: r.marcas || null, desacople: r.desacople != null ? r.desacople : null, _x: { garmin: true, soloRegistro: true, detalle: !!r.detalle },
     });
   });
   return out;
@@ -5088,6 +5099,13 @@ document.getElementById('btnConfirmarFit').addEventListener('click', async () =>
     if (s.ascensoM != null) entrada.elevM = Math.round(s.ascensoM);
     if (s.avgSpeedMs > 0 && s.duracionSeg > 0 && (disciplina === 'carrera' || disciplina === 'caminata')) entrada.ritmoSegKm = Math.round(1000 / s.avgSpeedMs);
     entrada.detalle = !!s.muestras || (s.vueltas && s.vueltas.length > 0);
+    // para Logros: mejores tramos y desacople aeróbico de la curva (solo carrera y bici)
+    if (s.muestras && (disciplina === 'carrera' || disciplina === 'bici')) {
+      try {
+        const mc = lgMarcas(s.muestras, disciplina); if (Object.keys(mc).length) entrada.marcas = mc;
+        const dc = lgDesacople(s.muestras, disciplina); if (dc != null) entrada.desacople = dc;
+      } catch (e) { console.warn('marcas', e); }
+    }
     if (idx !== -1) registro[idx] = Object.assign({}, registro[idx], entrada); else registro.push(entrada);
     aGuardar.push({ id, fecha: s.fecha, deporte: disciplina, inicioMs: s.inicioMs || null, origen: s.origen, archivo: s.archivo,
       resumen: { duracionSeg: s.duracionSeg, distM: s.distM, avgHr: s.avgHr, maxHr: s.maxHr, avgSpeedMs: s.avgSpeedMs, maxSpeedMs: s.maxSpeedMs,
@@ -5218,6 +5236,148 @@ function saltosAnalizar(lista, hoy) {
   return out;
 }
 // ===== FIN SALTOS PURO =====
+
+// ===== INICIO LOGROS PURO =====
+// Logros (Hugo, 19-dic: "no solo valorar la eficacia sino también la eficiencia"). Eficacia = lograr lo que te propusiste (cumplir);
+// eficiencia = lograrlo con menos costo fisiológico (más ritmo o potencia por latido, menos desacople, intensidad bien repartida).
+// Todo sale de lo que ya está en el teléfono; ningún valor es personal.
+function lgNum(v) { const n = Number(v); return isFinite(n) ? n : 0; }
+function lgDias(a, b) { return Math.round((Date.UTC(+b.slice(0, 4), +b.slice(5, 7) - 1, +b.slice(8, 10)) - Date.UTC(+a.slice(0, 4), +a.slice(5, 7) - 1, +a.slice(8, 10))) / 86400000); }
+function lgSumar(iso, d) { const t = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10) + d)); return t.toISOString().slice(0, 10); }
+const LG_UMBRAL_KEY = { carrera: 'pulsoUmbralCarrera', bici: 'pulsoUmbralBici', kayak: 'pulsoUmbralKayak' };
+// Factor de eficiencia de una salida: carrera = metros por minuto por latido; bici = vatios por latido. null si no se puede comparar.
+// Solo cuentan salidas aeróbicas (pulso medio ≤ 95 % del umbral, si lo conocemos) de 20 min o más.
+function lgEFSesion(s, umbrales) {
+  const dur = lgNum(s.duracionSeg), hr = lgNum(s.pulso);
+  if (!(dur >= 1200) || !(hr > 40)) return null;
+  const u = lgNum((umbrales || {})[LG_UMBRAL_KEY[s.deporte]]);
+  if (u > 0 && hr > 0.95 * u) return null;
+  if (s.deporte === 'carrera') {
+    let ritmo = lgNum(s.ritmoSegKm);
+    if (!(ritmo > 0) && lgNum(s.distanciaM) > 0) ritmo = dur / (lgNum(s.distanciaM) / 1000);
+    if (!(ritmo > 150 && ritmo < 900)) return null;
+    return (60000 / ritmo) / hr;
+  }
+  if (s.deporte === 'bici') { const w = lgNum(s.watts); return w > 40 ? w / hr : null; }
+  return null;
+}
+// Compara los últimos 28 días con los 28 anteriores. Hacen falta 3 salidas comparables en cada ventana.
+function lgTendenciaEF(sesiones, hoy, umbrales) {
+  const out = {};
+  ['carrera', 'bici'].forEach((dep) => {
+    const rec = [], pre = [];
+    (sesiones || []).forEach((s) => {
+      if (s.deporte !== dep || !s.fecha) return;
+      const f = String(s.fecha).slice(0, 10), d = lgDias(f, hoy);
+      if (d < 0 || d > 55) return;
+      const ef = lgEFSesion(s, umbrales); if (ef == null) return;
+      (d <= 27 ? rec : pre).push(ef);
+    });
+    const prom = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+    const r = { nRec: rec.length, nPre: pre.length, pct: null, nivel: 'sin' };
+    if (rec.length >= 3 && pre.length >= 3) {
+      r.pct = (prom(rec) - prom(pre)) / prom(pre) * 100;
+      r.nivel = r.pct >= 3 ? 'sube' : (r.pct <= -3 ? 'baja' : 'estable');
+    }
+    out[dep] = r;
+  });
+  return out;
+}
+// Desacople aeróbico (Pa:HR): cuánto cae la eficiencia de la primera a la segunda mitad de una salida constante. < 5 % = base aeróbica sólida.
+// m = curva { t, hr, vel | pot }; salta el calentamiento (los primeros 10 min o el 15 %) y las paradas. Con cuestas o pausas largas no es confiable.
+function lgDesacople(m, dep) {
+  if (!m || !m.t || !m.hr) return null;
+  const sal = dep === 'bici' ? m.pot : m.vel;
+  if (!sal) return null;
+  const tot = m.t[m.t.length - 1] - m.t[0];
+  if (!(tot >= 1800)) return null;
+  const desde = m.t[0] + Math.min(600, tot * 0.15), medio = desde + (m.t[m.t.length - 1] - desde) / 2;
+  const acc = [[0, 0, 0], [0, 0, 0]];
+  for (let i = 0; i < m.t.length; i++) {
+    if (m.t[i] < desde) continue;
+    const o = sal[i], h = m.hr[i];
+    if (!(h > 40) || o == null || !(o > (dep === 'bici' ? 20 : 0.8))) continue;
+    const k = m.t[i] < medio ? 0 : 1;
+    acc[k][0] += o; acc[k][1] += h; acc[k][2]++;
+  }
+  if (acc[0][2] < 60 || acc[1][2] < 60) return null;
+  const ef = (a) => (a[0] / a[2]) / (a[1] / a[2]);
+  const e1 = ef(acc[0]), e2 = ef(acc[1]);
+  return Math.round((e1 - e2) / e1 * 1000) / 10;
+}
+// Tiempo mínimo (seg) para cubrir `metros` seguidos, con la distancia acumulada de la curva
+function lgMejorTramoDist(m, metros) {
+  if (!m || !m.t || !m.dist) return null;
+  let mejor = null, j = 0;
+  for (let i = 0; i < m.t.length; i++) {
+    if (m.dist[i] == null) continue;
+    while (j < i && (m.dist[j] == null || m.dist[i] - m.dist[j] > metros + 1e-6)) j++;
+    // retrocede un paso para quedar justo en `metros` o más
+    let k = j; while (k > 0 && m.dist[k] != null && m.dist[i] - m.dist[k] < metros) k--;
+    if (m.dist[k] != null && m.dist[i] - m.dist[k] >= metros - 1e-6) { const dt = m.t[i] - m.t[k]; if (dt > 0 && (mejor === null || dt < mejor)) mejor = dt; }
+  }
+  return mejor;
+}
+// Mayor potencia media sostenida durante `seg` segundos
+function lgMejorPotencia(m, seg) {
+  if (!m || !m.t || !m.pot) return null;
+  let mejor = null, j = 0, suma = 0, n = 0;
+  for (let i = 0; i < m.t.length; i++) {
+    if (m.pot[i] != null) { suma += m.pot[i]; n++; }
+    while (j < i && m.t[i] - m.t[j] > seg) { if (m.pot[j] != null) { suma -= m.pot[j]; n--; } j++; }
+    if (m.t[i] - m.t[0] >= seg - 1 && n >= seg * 0.5 / Math.max(1, (m.t[m.t.length - 1] - m.t[0]) / m.t.length) && n > 0) { const v = suma / n; if (mejor === null || v > mejor) mejor = v; }
+  }
+  return mejor === null ? null : Math.round(mejor);
+}
+// Marcas de una salida a partir de su curva: { km1, km5 (seg), p5, p20 (W) }; solo las que se pueden medir
+function lgMarcas(m, dep) {
+  const o = {};
+  if (dep === 'carrera') {
+    const a = lgMejorTramoDist(m, 1000), b = lgMejorTramoDist(m, 5000);
+    if (a) o.km1 = Math.round(a); if (b) o.km5 = Math.round(b);
+  }
+  if (dep === 'bici') {
+    const a = lgMejorPotencia(m, 300), b = lgMejorPotencia(m, 1200);
+    if (a) o.p5 = a; if (b) o.p20 = b;
+  }
+  return o;
+}
+// Récords personales. Cada uno: { clave, deporte, titulo, valor, unidad, fecha, reciente }; `reciente` = lo batiste en los últimos 14 días
+// y ya había un valor anterior (la primera marca no cuenta como récord).
+const LG_MEDIDAS = [
+  { clave: 'larga', titulo: 'Salida más larga', unidad: 'm', mejor: 'max', deps: ['carrera', 'bici', 'kayak'], valor: (s) => lgNum(s.distanciaM) },
+  { clave: 'desnivel', titulo: 'Mayor desnivel', unidad: 'm', mejor: 'max', deps: ['carrera', 'bici'], valor: (s) => lgNum(s.elevM) },
+  { clave: 'km1', titulo: 'Mejor kilómetro', unidad: 's', mejor: 'min', deps: ['carrera'], valor: (s) => lgNum(s.marcas && s.marcas.km1) },
+  { clave: 'km5', titulo: 'Mejores 5 km', unidad: 's', mejor: 'min', deps: ['carrera'], valor: (s) => lgNum(s.marcas && s.marcas.km5) },
+  { clave: 'p5', titulo: 'Potencia 5 min', unidad: 'W', mejor: 'max', deps: ['bici'], valor: (s) => lgNum(s.marcas && s.marcas.p5) },
+  { clave: 'p20', titulo: 'Potencia 20 min', unidad: 'W', mejor: 'max', deps: ['bici'], valor: (s) => lgNum(s.marcas && s.marcas.p20) },
+];
+function lgRecords(sesiones, hoy) {
+  const out = [];
+  LG_MEDIDAS.forEach((med) => {
+    med.deps.forEach((dep) => {
+      const lista = (sesiones || []).filter((s) => s.deporte === dep && s.fecha && med.valor(s) > 0).sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
+      if (!lista.length) return;
+      let mejor = null, mejorFecha = null, previos = 0, batio = false;
+      lista.forEach((s) => {
+        const v = med.valor(s);
+        if (mejor === null) { mejor = v; mejorFecha = String(s.fecha).slice(0, 10); return; }
+        previos++;
+        if (med.mejor === 'max' ? v > mejor : v < mejor) { mejor = v; mejorFecha = String(s.fecha).slice(0, 10); batio = true; }
+      });
+      out.push({ clave: med.clave, deporte: dep, titulo: med.titulo, valor: mejor, unidad: med.unidad, fecha: mejorFecha, n: lista.length,
+        reciente: batio && lgDias(mejorFecha, hoy) >= 0 && lgDias(mejorFecha, hoy) <= 14 });
+    });
+  });
+  return out;
+}
+// Niveles de una racha: devuelve { nivel (0 = todavía no), siguiente (semanas para el próximo o null) }
+const LG_NIVELES = [2, 4, 8, 12, 26, 52];
+function lgNivelRacha(n) {
+  let nivel = 0; LG_NIVELES.forEach((x, i) => { if (n >= x) nivel = i + 1; });
+  return { nivel, siguiente: nivel < LG_NIVELES.length ? LG_NIVELES[nivel] : null };
+}
+// ===== FIN LOGROS PURO =====
 
 function leerSaltos() {
   try { return JSON.parse(localStorage.getItem('entrenamiento_saltos')) || []; } catch (e) { return []; }
@@ -7789,6 +7949,91 @@ function mnEscribir(k, v) {
 function mnChip(e) { return '<span class="mnChip mn-' + e + '">' + MN_ETIQ[e] + '</span>'; }
 function mnBarra(v, meta) { const p = meta > 0 ? Math.min(100, Math.round(100 * v / meta)) : 0; return '<div class="mnBar ' + (v >= meta ? 'ok' : '') + '"><i style="width:' + p + '%"></i></div>'; }
 function mnNombreDeporte(k) { return esc(DISC_LABEL[k] || k); }
+
+const LS_LG_CFG = 'plan_logros_config';
+function lgFmtRecord(r) {
+  if (r.unidad === 'm') return r.valor >= 1000 ? fmtN(r.valor / 1000, 2) + ' km' : Math.round(r.valor) + ' m';
+  if (r.unidad === 's') return segARelojes(Math.round(r.valor));
+  return Math.round(r.valor) + ' ' + r.unidad;
+}
+function lgFila(icono, titulo, valor, detalle, tono) {
+  return '<div style="display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--line)"><div style="font-size:1.3rem;line-height:1.2">' + icono + '</div>' +
+    '<div style="flex:1"><div style="display:flex;justify-content:space-between;gap:8px"><b style="font-size:0.88rem">' + esc(titulo) + '</b><span class="mono" style="color:' + (tono || 'var(--accent)') + ';white-space:nowrap">' + valor + '</span></div>' +
+    (detalle ? '<div class="hint" style="margin:2px 0 0">' + detalle + '</div>' : '') + '</div></div>';
+}
+function lgChipsNivel(n) {
+  const v = lgNivelRacha(n);
+  return LG_NIVELES.map((x, i) => '<span class="mnChip ' + (i < v.nivel ? 'mn-ok' : 'mn-sin') + '" style="margin-right:3px">' + x + '</span>').join('') +
+    (v.siguiente ? '<div class="hint" style="margin:3px 0 0">Te faltan ' + (v.siguiente - n) + (v.siguiente - n === 1 ? ' semana' : ' semanas') + ' para el próximo nivel (' + v.siguiente + ').</div>' : '<div class="hint" style="margin:3px 0 0">¡Nivel máximo!</div>');
+}
+function renderLogros() {
+  const cont = document.getElementById('lgContenido'), chk = document.getElementById('lgActivo');
+  try {
+    const cfg = leerJsonLS(LS_LG_CFG, {});
+    const activo = cfg.activo !== false;
+    chk.checked = activo;
+    chk.onchange = () => { try { localStorage.setItem(LS_LG_CFG, JSON.stringify(Object.assign({}, leerJsonLS(LS_LG_CFG, {}), { activo: chk.checked }))); } catch (e) { toast('No se pudo guardar: ' + e.message); } renderLogros(); };
+    if (!activo) { cont.innerHTML = ''; return; }
+    const hoy = hoyISO(), ctx = informeContexto(), umbrales = leerUmbrales(), ses = leerSesionesCrudas();
+    if (!ses.length) { cont.innerHTML = '<div class="card"><p>Todavía no encontré sesiones. Los logros se arman con lo que cargues en Correr, Bici, Kayak o Fuerza, o importes de Garmin.</p></div>'; return; }
+
+    // ---------- EFICACIA ----------
+    const datos = { sueno: leerJsonLS(LS_MN_SUENO, {}), perfil: leerPerfil(), pesoNutri: leerJsonLS('nutricion_peso_kg', null), factorProt: leerJsonLS('nutricion_factor_proteina', null), nutriDia: mnNutriDia(leerNutricionResumen()) };
+    const racha = mnRacha(mnNormalizar(ctx.sesiones), datos, mnCfgEfectiva(datos, leerJsonLS(LS_MN_CFG, {})), hoy);
+    const sinFaltar = semanasSinFaltar(ctx, hoy);
+    let ef = '<div class="card"><div class="mnHead"><h3 style="margin:0">🎯 Eficacia</h3><span class="mnChip mn-sin">cumplir y superar</span></div>';
+    ef += lgFila('🔥', 'Mínimos de la semana', racha + (racha === 1 ? ' semana' : ' semanas'), 'seguidas con fuerza y aeróbico cumplidos.' + '<div style="margin-top:4px">' + lgChipsNivel(racha) + '</div>');
+    ef += lgFila('🚦', 'Plan cumplido', sinFaltar + (sinFaltar === 1 ? ' semana' : ' semanas'), sinFaltar ? 'seguidas sin faltar a ninguna sesión del ciclo (cada sesión con al menos un cuarto de lo planificado).' : 'Se cuenta cuando hay un ciclo activo y completás sus sesiones. La semana en curso no entra hasta que termina.');
+    const recs = lgRecords(ses, hoy);
+    if (recs.length) {
+      ef += '<div class="hint" style="margin:10px 0 0"><b>Récords personales</b> (🆕 = batido en los últimos 14 días)</div>';
+      recs.forEach((r) => { ef += lgFila(r.reciente ? '🆕' : '🏅', mnNombreDeporte(r.deporte) + ' · ' + r.titulo, lgFmtRecord(r), fechaCorta(r.fecha) + (r.n > 1 ? ' · entre ' + r.n + ' salidas' : '')); });
+    }
+    const hayGarminSinMarcas = ses.some((x) => x._x && x._x.garmin && x._x.detalle && !x.marcas && (x.deporte === 'carrera' || x.deporte === 'bici'));
+    ef += '<p class="hint" style="margin:8px 0 0">Los mejores km, 5 km y potencias salen de la curva de las actividades que importás de Garmin (Datos). ' + (hayGarminSinMarcas ? 'Alguna actividad importada antes de hoy no los tiene: volvé a importar su archivo para sumarlos.' : '') + '</p></div>';
+
+    // ---------- EFICIENCIA ----------
+    const tend = lgTendenciaEF(ses, hoy, umbrales);
+    let ei = '<div class="card"><div class="mnHead"><h3 style="margin:0">⚙️ Eficiencia</h3><span class="mnChip mn-sin">más con menos</span></div>';
+    const textoEF = { carrera: ['carrera', 'a igual pulso corrés más rápido', 'metros por minuto por cada latido'], bici: ['bici', 'a igual pulso hacés más potencia', 'vatios por latido'] };
+    ['carrera', 'bici'].forEach((dep) => {
+      const t = tend[dep];
+      if (t.nivel === 'sin') {
+        ei += lgFila('💓', 'Eficiencia aeróbica · ' + mnNombreDeporte(dep), '–', 'Faltan salidas aeróbicas comparables (≥ 20 min, con pulso' + (dep === 'bici' ? ' y potencia' : '') + ', por debajo del 95 % del umbral): hay ' + t.nRec + ' en los últimos 28 días y ' + t.nPre + ' en los 28 anteriores; hacen falta 3 en cada período.', 'var(--text-dim)');
+      } else {
+        const ic = t.nivel === 'sube' ? '📈' : (t.nivel === 'baja' ? '📉' : '➖');
+        const txt = t.nivel === 'sube' ? 'Mejoró: ' + textoEF[dep][1] + '.' : (t.nivel === 'baja' ? 'Bajó: ahora ' + textoEF[dep][1].replace('corrés más rápido', 'corrés más lento').replace('hacés más potencia', 'hacés menos potencia') + '. Puede ser cansancio, calor o la ruta, no solo estado físico.' : 'Estable respecto de los 28 días anteriores (la diferencia es menor al 3 %).');
+        ei += lgFila(ic, 'Eficiencia aeróbica · ' + mnNombreDeporte(dep), (t.pct >= 0 ? '+' : '') + fmtN(t.pct, 1) + ' %', txt + ' <span style="opacity:.8">Mide ' + textoEF[dep][2] + '; ' + t.nRec + ' salidas contra ' + t.nPre + '.</span>', t.nivel === 'baja' ? '#d9705a' : (t.nivel === 'sube' ? '#6ec6a0' : 'var(--text-dim)'));
+      }
+    });
+    // desacople
+    const conDes = ses.filter((x) => x.desacople != null && x.fecha).sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+    if (conDes.length) {
+      const u = conDes[0], mejor = conDes.reduce((m, x) => (x.desacople < m.desacople ? x : m), conDes[0]);
+      const bueno = u.desacople < 5;
+      ei += lgFila(bueno ? '🧘' : '🌡️', 'Desacople aeróbico (última salida larga)', fmtN(u.desacople, 1) + ' %',
+        (bueno ? 'Menos de 5 %: tu pulso casi no se escapó de la primera a la segunda mitad. Señal de base aeróbica sólida. ' : 'Más de 5 %: el pulso subió o el ritmo cayó en la segunda mitad. Con cuestas, calor o poca base es normal. ') +
+        mnNombreDeporte(u.deporte) + ', ' + fechaCorta(u.fecha) + '. Tu mejor: ' + fmtN(mejor.desacople, 1) + ' % (' + fechaCorta(mejor.fecha) + ').', bueno ? '#6ec6a0' : 'var(--accent)');
+    } else {
+      ei += lgFila('🧘', 'Desacople aeróbico', '–', 'Se calcula con la curva de salidas de 30 min o más (carrera o bici) importadas de Garmin, a ritmo constante.', 'var(--text-dim)');
+    }
+    // 80/20 por semana
+    let seguidas = 0, ult = null; const dom0 = inicioSemanaISO(hoy);
+    for (let i = 1; i <= 12; i++) {
+      const dom = sumarDiasISO(dom0, -7 * i), I = calcularIntensidad(ctx, { desde: dom, hasta: sumarDiasISO(dom, 6) });
+      const bien = I && I.total >= 7200 && I.veredicto && (I.veredicto.nivel === 'ok' || I.veredicto.nivel === 'cerca');
+      if (i === 1) ult = I && I.total ? I : null;
+      if (bien) seguidas++; else break;
+    }
+    ei += lgFila('⚖️', 'Intensidad bien repartida', seguidas + (seguidas === 1 ? ' semana' : ' semanas'),
+      'seguidas cerca del 80/20 (la mayor parte suave y poco en zona media), con al menos 2 h de entrenamiento aeróbico.' + (ult ? ' La semana pasada: ' + Math.round(ult.p.baja * 100) + ' % suave, ' + Math.round(ult.p.media * 100) + ' % medio, ' + Math.round(ult.p.alta * 100) + ' % fuerte' + (ult.total < 7200 ? ' (menos de 2 h: son pocas horas para juzgar)' : '') + '.' : ''));
+    ei += '<p class="hint" style="margin:8px 0 0">Son indicadores orientativos, no diagnósticos: el calor, el viento, las cuestas, el sueño o el café mueven el pulso. Por eso se comparan períodos de 4 semanas y no una salida suelta.</p></div>';
+    cont.innerHTML = ef + ei;
+  } catch (e) {
+    cont.innerHTML = '<div class="card"><p>No pude armar Logros: ' + esc(e && e.message ? e.message : e) + '</p></div>';
+    console.error(e);
+  }
+}
 
 function renderMinimos() {
   try { renderMinimosInterno(); }
