@@ -3503,6 +3503,8 @@ function actRutaSvg(lat, lon) {
   const d = pts.map((p, i) => (i ? 'L' : 'M') + (ox + (xs[i] - x0) * esc2).toFixed(1) + ' ' + (H - (oy + (ys[i] - y0) * esc2)).toFixed(1)).join('');
   return '<div style="margin-top:8px"><div class="hint" style="margin:0">Recorrido</div><svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;background:#1a2530;border-radius:6px"><path d="' + d + '" fill="none" stroke="#6ec6a0" stroke-width="2" stroke-linejoin="round"/></svg></div>';
 }
+// la cadencia de carrera de los archivos de Garmin viene por pierna (85 = 170 pasos/min): se muestra en pasos/min, como Garmin Connect y Correr
+function cadPasos(c, dep) { return (dep === 'carrera' || dep === 'caminata') && c > 0 && c < 110 ? c * 2 : c; }
 function htmlActividadDetalle(det) {
   const r = det.resumen || {}, m = det.muestras, dep = det.deporte;
   const esRitmo = dep === 'carrera' || dep === 'caminata';
@@ -3512,7 +3514,7 @@ function htmlActividadDetalle(det) {
   fila('Velocidad / ritmo medio', r.avgSpeedMs > 0 ? (esRitmo ? ritmo(r.avgSpeedMs) : (r.avgSpeedMs * 3.6).toFixed(1) + ' km/h') : null);
   fila('Velocidad / ritmo máximo', r.maxSpeedMs > 0 ? (esRitmo ? ritmo(r.maxSpeedMs) : (r.maxSpeedMs * 3.6).toFixed(1) + ' km/h') : null);
   fila('Potencia máx', r.maxPower ? Math.round(r.maxPower) + ' W' : null);
-  fila('Cadencia máx', r.cadMax ? Math.round(r.cadMax) : null);
+  fila('Cadencia máx', r.cadMax ? Math.round(cadPasos(r.cadMax, dep)) : null);
   fila('Desnivel −', r.descensoM != null ? Math.round(r.descensoM) + ' m' : null);
   fila('Calorías (Garmin)', r.calorias != null ? Math.round(r.calorias) + ' kcal (incluye el gasto basal)' : null);
   let html = filas.length ? '<table style="margin-top:6px"><tbody>' + filas.join('') + '</tbody></table>' : '';
@@ -3523,7 +3525,7 @@ function htmlActividadDetalle(det) {
       else html += actGrafico(m.t, m.vel.map((v) => (v != null ? v * 3.6 : null)), { titulo: 'Velocidad (km/h)', color: '#6ec6a0', ventana: 15, min: 0, fmt: (x) => x.toFixed(1) });
     }
     if (m.pot) html += actGrafico(m.t, m.pot, { titulo: 'Potencia (W)', color: '#c9a0ff', ventana: 15 });
-    if (m.cad) html += actGrafico(m.t, m.cad, { titulo: dep === 'bici' ? 'Cadencia (rpm)' : 'Cadencia (pasos/min o paladas/min)', color: '#8ab4f8', ventana: 15 });
+    if (m.cad) html += actGrafico(m.t, m.cad.map((c) => (c != null ? cadPasos(c, dep) : null)), { titulo: dep === 'bici' ? 'Cadencia (rpm)' : 'Cadencia (pasos/min o paladas/min)', color: '#8ab4f8', ventana: 15 });
     if (m.alt) html += actGrafico(m.t, m.alt, { titulo: 'Altura (m)', color: '#d0b070', ventana: 9, fmt: (x) => Math.round(x) });
     if (m.lat) html += actRutaSvg(m.lat, m.lon);
     // tiempo en zonas de pulso (Friel sobre el pulso de umbral)
@@ -3574,7 +3576,7 @@ function htmlDetalleSesion(s) {
   fila('Pulso máx', s.pulsoMax ? s.pulsoMax + ' lpm' : null);
   const umbralPulso = s.deporte === 'carrera' ? u.pulsoUmbralCarrera : (s.deporte === 'bici' ? u.pulsoUmbralBici : (s.deporte === 'kayak' ? u.pulsoUmbralKayak : null));
   if (s.pulso && umbralPulso) fila('Pulso medio / umbral', Math.round(100 * s.pulso / umbralPulso) + '%');
-  fila('Cadencia', s.cadencia ? s.cadencia + ' pasos/min' : null);
+  fila('Cadencia', s.cadencia ? Math.round(cadPasos(s.cadencia, s.deporte)) + (s.deporte === 'bici' ? ' rpm' : ' pasos/min') : null);
   fila('Desnivel +', s.elevM ? s.elevM + ' m' : null);
   fila('Desacople', s.desacoplePct != null ? Number(s.desacoplePct).toFixed(1) + '%' : null);
   fila('Eficiencia aeróbica', s.efAerobica ? Number(s.efAerobica).toFixed(2) + ' m/min por lpm' : null);
