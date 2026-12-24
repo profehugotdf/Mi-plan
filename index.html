@@ -8095,6 +8095,13 @@ function renderLogros() {
   }
 }
 
+// Series, repeticiones y kilos de la semana que publica la app Fuerza (`entrenamiento_fuerza_semanal`). Solo informativo: no entra en el cumplimiento.
+function mnDetalleFuerza(inicioSemana) {
+  const d = leerJsonLS('entrenamiento_fuerza_semanal', null);
+  const sem = d && Array.isArray(d.semanas) ? d.semanas.filter((x) => x && x.inicio === inicioSemana)[0] : null;
+  if (!sem || !(sem.series > 0)) return '';
+  return '<p class="hint">' + sem.series + ' series' + (sem.reps ? ' · ' + fmtN(sem.reps) + ' repeticiones' : '') + (sem.volumenKg ? ' · ' + fmtN(sem.volumenKg) + ' kg movidos' : '') + ' (de la app Fuerza)</p>';
+}
 function renderMinimos() {
   try { renderMinimosInterno(); }
   catch (e) { mnAvisar('No pude armar Mínimos: ' + (e && e.message ? e.message : e)); }
@@ -8128,7 +8135,7 @@ function renderMinimosInterno() {
   const porDep = Object.keys(a.porDeporte).map((k) => mnNombreDeporte(k) + ' ' + fmtN(a.porDeporte[k]) + ' min').join(' · ');
   let h = '';
   h += '<div class="card"><div class="mnHead"><h3 style="margin:0">Fuerza</h3>' + mnChip(f.estado) + '</div>' +
-    '<div class="mnBig">' + f.sesiones + ' <small>de ' + f.metaSesiones + ' sesiones · ' + f.min + ' de ' + f.metaMin + ' min</small></div>' + mnBarra(f.min, f.metaMin) + '</div>';
+    '<div class="mnBig">' + f.sesiones + ' <small>de ' + f.metaSesiones + ' sesiones · ' + f.min + ' de ' + f.metaMin + ' min</small></div>' + mnBarra(f.min, f.metaMin) + mnDetalleFuerza(r.dias[0]) + '</div>';
   h += '<div class="card"><div class="mnHead"><h3 style="margin:0">Aeróbico</h3>' + mnChip(a.estado) + '</div>' +
     '<div class="mnBig">' + a.min + ' <small>de ' + a.meta + ' min</small></div>' + mnBarra(a.min, a.meta) +
     '<p class="hint">' + (porDep || 'Sin sesiones esta semana.') + (a.sinDuracion ? ' · ' + a.sinDuracion + ' sesión(es) sin duración registrada' : '') + '</p></div>';
