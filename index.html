@@ -3505,6 +3505,16 @@ function actRutaSvg(lat, lon) {
 }
 // la cadencia de carrera de los archivos de Garmin viene por pierna (85 = 170 pasos/min): se muestra en pasos/min, como Garmin Connect y Correr
 function cadPasos(c, dep) { return (dep === 'carrera' || dep === 'caminata') && c > 0 && c < 110 ? c * 2 : c; }
+// Ejercicios, series, repeticiones y kilos que el reloj registró en una sesión de fuerza (mensajes "set" del .fit)
+function htmlSeriesFuerza(sr) {
+  if (!sr || !sr.ejercicios || !sr.ejercicios.length) return '';
+  const resumen = sr.totalSeries + ' series · ' + sr.totalReps + ' reps' + (sr.volumenKg ? ' · ' + sr.volumenKg + ' kg movidos' : '') + (sr.descansoPromSeg ? ' · descanso medio ' + segARelojes(sr.descansoPromSeg) : '');
+  const filasSeries = (e) => e.series.map((x, i) => '<tr><td>' + (i + 1) + '</td><td class="mono">' + (x.reps != null ? x.reps + ' reps' : (x.durSeg != null ? Math.round(x.durSeg) + ' s' : '–')) + '</td><td class="mono">' + (x.kg ? String(x.kg).replace('.', ',') + ' kg' : 'peso corporal') + '</td></tr>').join('');
+  return '<div class="hint" style="margin:10px 0 2px">🏋️ Series del reloj: ' + resumen + '</div>' +
+    sr.ejercicios.map((e) => '<details style="margin-top:4px"' + (sr.ejercicios.length <= 3 ? ' open' : '') + '><summary style="cursor:pointer"><b>' + esc(e.nombre) + '</b> · ' + e.series.length + ' serie' + (e.series.length === 1 ? '' : 's') + '</summary>' +
+      '<table style="margin-top:4px;font-size:0.78rem"><tbody>' + filasSeries(e) + '</tbody></table></details>').join('') +
+    '<p class="hint" style="margin-top:4px">El reloj guarda la categoría del ejercicio, no su nombre exacto: si hizo uno parecido, puede haberlo confundido.</p>';
+}
 function htmlActividadDetalle(det) {
   const r = det.resumen || {}, m = det.muestras, dep = det.deporte;
   const esRitmo = dep === 'carrera' || dep === 'caminata';
@@ -3518,6 +3528,7 @@ function htmlActividadDetalle(det) {
   fila('Desnivel −', r.descensoM != null ? Math.round(r.descensoM) + ' m' : null);
   fila('Calorías (Garmin)', r.calorias != null ? Math.round(r.calorias) + ' kcal (incluye el gasto basal)' : null);
   let html = filas.length ? '<table style="margin-top:6px"><tbody>' + filas.join('') + '</tbody></table>' : '';
+  html += htmlSeriesFuerza(det.series);
   if (m && m.t) {
     if (m.hr) html += actGrafico(m.t, m.hr, { titulo: 'Pulso (lpm)', color: '#e0705a', ventana: 9 });
     if (m.vel) {
@@ -4730,14 +4741,59 @@ function leerCampoFit(dv, offset, size, baseType, littleEndian) {
   else v = (bt === 0x85) ? dv.getInt32(offset, littleEndian) : dv.getUint32(offset, littleEndian);
   return v === FIT_INVALIDO[bt] ? null : v;
 }
-// Devuelve { session: [campos], lap: [campos], record: [campos] }; cada "campos" es { numeroDeCampo: valor } y trae `_ts` (segundos FIT)
+// Mensaje "set" (global 225) de las sesiones de fuerza: una serie activa (set_type 1) o un descanso (0).
+// Campos: 0 duración (ms), 3 repeticiones, 4 peso (kg × 16), 5 tipo, 6 inicio, 7 y 8 categoría y subcategoría (arreglos de
+// candidatas, la primera válida es la más probable), 10 orden. Los inválidos (0xFFFF / 0xFFFFFFFF) quedan sin definir.
+function leerSetFit(dv, offset, def) {
+  const s = {}; let sub = offset; const le = def.le;
+  def.fields.forEach((f) => {
+    if (f.num === 0 && f.size === 4) { const v = dv.getUint32(sub, le); if (v !== 0xFFFFFFFF) s.durMs = v; }
+    else if (f.num === 3 && f.size === 2) { const v = dv.getUint16(sub, le); if (v !== 0xFFFF) s.reps = v; }
+    else if (f.num === 4 && f.size === 2) { const v = dv.getUint16(sub, le); if (v !== 0xFFFF) s.peso16 = v; }
+    else if (f.num === 5 && f.size === 1) { const v = dv.getUint8(sub); if (v !== 0xFF) s.tipo = v; }
+    else if (f.num === 6 && f.size === 4) { const v = dv.getUint32(sub, le); if (v !== 0xFFFFFFFF) s.inicio = v; }
+    else if (f.num === 254 && f.size === 4) { const v = dv.getUint32(sub, le); if (v !== 0xFFFFFFFF) s.ts = v; }
+    else if (f.num === 10 && f.size === 2) { const v = dv.getUint16(sub, le); if (v !== 0xFFFF) s.idx = v; }
+    else if ((f.num === 7 || f.num === 8) && f.size >= 2 && f.size % 2 === 0) {
+      const a = []; for (let i = 0; i + 1 < f.size; i += 2) { const v = dv.getUint16(sub + i, le); if (v !== 0xFFFF && v !== 0xFFFE) a.push(v); }
+      s[f.num === 7 ? 'cats' : 'subs'] = a;
+    }
+    sub += f.size;
+  });
+  return s;
+}
+// Nombres de las categorías de ejercicio de Garmin (enum exercise_category del FIT SDK, por número). El archivo solo trae el número
+// de categoría (a veces con una subcategoría), no el nombre exacto del ejercicio: por eso es una referencia y se puede confundir uno parecido.
+const FIT_CATEGORIAS_EJERCICIO = ['Press de banca', 'Elevación de talones', 'Cardio', 'Carga (carry)', 'Rotacional (chop)', 'Core', 'Abdominales (crunch)', 'Curl de bíceps', 'Peso muerto', 'Aperturas (flye)', 'Elevación de cadera', 'Estabilidad de cadera', 'Swing de cadera', 'Hiperextensión', 'Elevación lateral', 'Curl de pierna', 'Elevación de piernas', 'Zancada (lunge)', 'Levantamiento olímpico', 'Plancha', 'Pliometría', 'Dominadas', 'Flexiones', 'Remo', 'Press de hombro', 'Estabilidad de hombro', 'Encogimientos (shrug)', 'Abdominales (sit-up)', 'Sentadilla', 'Cuerpo completo', 'Extensión de tríceps', 'Entrada en calor', 'Correr'];
+// Agrupa las series activas por ejercicio (categoría + subcategoría), en el orden en que se hicieron. Igual criterio que el importador de Fuerza.
+// Devuelve { ejercicios:[{nombre, cat, sub, series:[{reps, kg, durSeg}]}], totalSeries, totalReps, volumenKg, descansoPromSeg } o null si no hay series.
+function agruparSeriesFit(sets) {
+  const lista = sets || [];
+  const activos = lista.filter((x) => x.tipo === 1).sort((a, b) => (a.idx != null ? a.idx : 0) - (b.idx != null ? b.idx : 0));
+  if (!activos.length) return null;
+  const grupos = {}, orden = [];
+  let totalReps = 0, volumenKg = 0;
+  activos.forEach((x) => {
+    const cat = x.cats && x.cats.length ? x.cats[0] : null, sub = x.subs && x.subs.length ? x.subs[0] : null;
+    const clave = (cat != null ? cat : 'x') + '_' + (sub != null ? sub : 'x');
+    if (!grupos[clave]) { grupos[clave] = { nombre: cat != null && FIT_CATEGORIAS_EJERCICIO[cat] ? FIT_CATEGORIAS_EJERCICIO[cat] : 'Ejercicio sin clasificar', cat, sub, series: [] }; orden.push(clave); }
+    const kg = x.peso16 != null && x.peso16 !== 0xFFFE ? Math.round(x.peso16 / 16 * 100) / 100 : null;
+    const reps = x.reps != null && x.reps !== 0xFFFE ? x.reps : null;
+    grupos[clave].series.push({ reps, kg, durSeg: x.durMs != null ? Math.round(x.durMs / 100) / 10 : null });
+    if (reps) { totalReps += reps; if (kg) volumenKg += reps * kg; }
+  });
+  const desc = lista.filter((x) => x.tipo === 0 && x.durMs != null);
+  return { ejercicios: orden.map((k) => grupos[k]), totalSeries: activos.length, totalReps, volumenKg: Math.round(volumenKg),
+    descansoPromSeg: desc.length ? Math.round(desc.reduce((a, x) => a + x.durMs / 1000, 0) / desc.length) : null };
+}
+// Devuelve { session: [campos], lap: [campos], record: [campos], set: [series] }; cada "campos" es { numeroDeCampo: valor } y trae `_ts` (segundos FIT)
 function parsearActividadFit(buffer) {
   const dv = new DataView(buffer);
   const headerSize = dv.getUint8(0);
   const dataSize = dv.getUint32(4, true);
   const finDatos = Math.min(headerSize + dataSize, dv.byteLength);
   let offset = headerSize;
-  const defs = {}, out = { session: [], lap: [], record: [] };
+  const defs = {}, out = { session: [], lap: [], record: [], set: [] };
   let ultimoTs = null;
   const NOMBRE = { 18: 'session', 19: 'lap', 20: 'record' };
   try {
@@ -4761,6 +4817,7 @@ function parsearActividadFit(buffer) {
     const def = defs[localType];
     if (!def) break;
     const nombre = NOMBRE[def.global];
+    if (def.global === 225 && compOff == null) { out.set.push(leerSetFit(dv, offset, def)); }
     if (nombre) {
       const campos = {}; let sub = offset;
       def.fields.forEach((f) => { const v = leerCampoFit(dv, sub, f.size, f.bt, def.le); if (v != null) campos[f.num] = v; sub += f.size; });
@@ -4822,6 +4879,7 @@ function actividadesDeFit(crudo, nombreArchivo, fechaLocalDeMs) {
       velProm: l[13] != null ? l[13] / 1000 : null, hrProm: l[15] != null ? l[15] : null, hrMax: l[16] != null ? l[16] : null,
       cadProm: l[17] != null ? l[17] : null, potProm: l[19] != null ? l[19] : null, ascensoM: l[21] != null ? l[21] : null,
     }));
+    const seriesFit = agruparSeriesFit((crudo.set || []).filter((x) => enRango(x.inicio != null ? x.inicio : x.ts)));
     return {
       idFuente: startRaw != null ? startRaw + (idx ? '_' + (idx + 1) : '') : null,
       inicioMs, fecha: inicioMs != null ? fechaLocalDeMs(inicioMs) : null,
@@ -4832,7 +4890,7 @@ function actividadesDeFit(crudo, nombreArchivo, fechaLocalDeMs) {
       avgPower: c[20] != null ? c[20] : null, maxPower: c[21] != null ? c[21] : null,
       cadProm: c[18] != null ? c[18] : null, cadMax: c[19] != null ? c[19] : null,
       ascensoM: c[22] != null ? c[22] : null, descensoM: c[23] != null ? c[23] : null, calorias: c[11] != null ? c[11] : null,
-      vueltas, muestras: m.t.length >= 2 ? m : null, archivo: nombreArchivo, origen: 'fit',
+      vueltas, muestras: m.t.length >= 2 ? m : null, series: seriesFit, archivo: nombreArchivo, origen: 'fit',
     };
   });
 }
@@ -5100,7 +5158,7 @@ document.getElementById('btnConfirmarFit').addEventListener('click', async () =>
     if (s.cadProm) entrada.cadencia = Math.round(s.cadProm);
     if (s.ascensoM != null) entrada.elevM = Math.round(s.ascensoM);
     if (s.avgSpeedMs > 0 && s.duracionSeg > 0 && (disciplina === 'carrera' || disciplina === 'caminata')) entrada.ritmoSegKm = Math.round(1000 / s.avgSpeedMs);
-    entrada.detalle = !!s.muestras || (s.vueltas && s.vueltas.length > 0);
+    entrada.detalle = !!s.muestras || (s.vueltas && s.vueltas.length > 0) || !!s.series;
     // para Logros: mejores tramos y desacople aeróbico de la curva (solo carrera y bici)
     if (s.muestras && (disciplina === 'carrera' || disciplina === 'bici')) {
       try {
@@ -5112,7 +5170,7 @@ document.getElementById('btnConfirmarFit').addEventListener('click', async () =>
     aGuardar.push({ id, fecha: s.fecha, deporte: disciplina, inicioMs: s.inicioMs || null, origen: s.origen, archivo: s.archivo,
       resumen: { duracionSeg: s.duracionSeg, distM: s.distM, avgHr: s.avgHr, maxHr: s.maxHr, avgSpeedMs: s.avgSpeedMs, maxSpeedMs: s.maxSpeedMs,
         avgPower: s.avgPower, maxPower: s.maxPower, cadProm: s.cadProm, cadMax: s.cadMax, ascensoM: s.ascensoM, descensoM: s.descensoM, calorias: s.calorias, tss },
-      vueltas: s.vueltas || [], muestras: s.muestras || null, v: 1 });
+      vueltas: s.vueltas || [], muestras: s.muestras || null, series: s.series || null, v: 1 });
     importadas++;
   });
   try { localStorage.setItem(LS_REGISTRO_FORMA, JSON.stringify(registro)); }
@@ -5120,7 +5178,7 @@ document.getElementById('btnConfirmarFit').addEventListener('click', async () =>
   // la curva: si no se puede guardar se avisa (el resumen ya quedó en el registro)
   let sinDetalle = 0, errorDetalle = '';
   for (const d of aGuardar) {
-    if (!d.muestras && !d.vueltas.length) continue;
+    if (!d.muestras && !d.vueltas.length && !d.series) continue;
     try { await actGuardarDetalle(d); } catch (e) { sinDetalle++; errorDetalle = e && e.message ? e.message : String(e); console.error('detalle actividad', e); }
   }
   const avisos = [];

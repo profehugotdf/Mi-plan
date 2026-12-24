@@ -5,7 +5,7 @@ const fs = require('fs'), assert = require('assert');
 const s = fs.readFileSync(__dirname + '/../index.html', 'utf8');
 const a = s.indexOf('// ===== INICIO ACTIVIDAD PURO ====='), b = s.indexOf('// ===== FIN ACTIVIDAD PURO =====');
 assert(a >= 0 && b > a, 'no encontré el bloque');
-const A = new Function(s.slice(a, b) + '; return {parsearActividadFit, actividadesDeFit, actTiempoEnZonas, actSuavizar, actDecimar, FIT_EPOCH_MS};')();
+const A = new Function(s.slice(a, b) + '; return {parsearActividadFit, actividadesDeFit, agruparSeriesFit, actTiempoEnZonas, actSuavizar, actDecimar, FIT_EPOCH_MS};')();
 let n = 0; const ok = (c, m) => { assert(c, m); n++; };
 const aprox = (x, y, tol, m) => ok(Math.abs(x - y) <= (tol || 1e-6), (m || '') + ' esperaba ' + y + ' y salió ' + x);
 
@@ -121,4 +121,35 @@ ok(A.actTiempoEnZonas({ t: [0, 1, 500, 501], hr: [140, 140, 140, 140] }, 150, [0
 // ---- suavizado y decimado ----
 ok(A.actSuavizar([1, null, 3], 3)[1] === 2, 'suavizado salta los nulos');
 ok(A.actDecimar(3000, 4000) === 1 && A.actDecimar(21600, 4000) === 6, 'decimado');
+// ---- series de fuerza (mensajes "set", global 225), con categorías en arreglo como en el archivo real del Forerunner 955 ----
+function defSet(local) {
+  // 254 ts u32 · 0 duración u32 · 3 reps u16 · 4 peso u16 · 5 tipo u8 · 6 inicio u32 · 7 categorías u16×3 · 8 subcategorías u16×3 · 10 orden u16
+  const campos = [[254, 4, 0x86], [0, 4, 0x86], [3, 2, 0x84], [4, 2, 0x84], [5, 1, 2], [6, 4, 0x86], [7, 6, 0x84], [8, 6, 0x84], [10, 2, 0x84]];
+  return Buffer.concat([Buffer.from([0x40 | local, 0, 0, 225 & 0xFF, 0, campos.length]), ...campos.map((c) => Buffer.from(c))]);
+}
+function datoSet(local, ts, durMs, reps, peso16, tipo, cats, subs, idx) {
+  const b = Buffer.alloc(1 + 4 + 4 + 2 + 2 + 1 + 4 + 6 + 6 + 2); let o = 0;
+  b.writeUInt8(local, o); o += 1; b.writeUInt32LE(ts, o); o += 4; b.writeUInt32LE(durMs, o); o += 4;
+  b.writeUInt16LE(reps, o); o += 2; b.writeUInt16LE(peso16, o); o += 2; b.writeUInt8(tipo, o); o += 1; b.writeUInt32LE(ts, o); o += 4;
+  cats.forEach((v) => { b.writeUInt16LE(v, o); o += 2; }); subs.forEach((v) => { b.writeUInt16LE(v, o); o += 2; }); b.writeUInt16LE(idx, o);
+  return b;
+}
+const SINV = 0xFFFF;
+const pf = [definicion(0, 18, SES2), dato(0, SES2, [T0 + 600, T0, 10, 600000, 600000]), defSet(1),
+  datoSet(1, T0 + 10, 25000, 8, 40 * 16, 1, [28, 5, SINV], [SINV, 3, SINV], 0),         // sentadilla 8 × 40 kg
+  datoSet(1, T0 + 40, 30000, 0xFFFF, 0xFFFF, 0, [SINV, SINV, SINV], [SINV, SINV, SINV], 1),  // descanso 30 s
+  datoSet(1, T0 + 70, 24000, 8, 42.5 * 16, 1, [28, 5, SINV], [SINV, 3, SINV], 2),       // misma categoría: 2.ª serie
+  datoSet(1, T0 + 100, 20000, 6, 0, 1, [22, SINV, SINV], [SINV, SINV, SINV], 3),        // flexiones, peso corporal
+  datoSet(1, T0 + 130, 40000, 0xFFFF, 0xFFFF, 1, [SINV, SINV, SINV], [SINV, SINV, SINV], 4)];  // sin clasificar, sin reps
+const crudoF = A.parsearActividadFit(buf(ensamblar(pf)));
+ok(crudoF.set.length === 5, 'lee los 5 mensajes set');
+const srf = A.actividadesDeFit(crudoF, 'fuerza.fit', fechaLocal)[0].series;
+ok(srf && srf.totalSeries === 4 && srf.totalReps === 22, 'series activas y repeticiones: ' + JSON.stringify(srf));
+ok(srf.ejercicios.length === 3 && srf.ejercicios[0].nombre === 'Sentadilla' && srf.ejercicios[1].nombre === 'Flexiones' && srf.ejercicios[2].nombre === 'Ejercicio sin clasificar', 'agrupa por categoría y respeta el orden');
+ok(srf.ejercicios[0].series.length === 2 && srf.ejercicios[0].series[0].kg === 40 && srf.ejercicios[0].series[1].kg === 42.5 && srf.ejercicios[0].series[0].reps === 8, 'kg y reps de cada serie');
+ok(srf.ejercicios[1].series[0].kg === 0 && srf.ejercicios[2].series[0].reps === null && srf.ejercicios[2].series[0].durSeg === 40, 'peso corporal y serie por tiempo');
+ok(srf.volumenKg === Math.round(8 * 40 + 8 * 42.5) && srf.descansoPromSeg === 30, 'volumen y descanso medio: ' + srf.volumenKg + ' / ' + srf.descansoPromSeg);
+ok(A.agruparSeriesFit([]) === null && A.agruparSeriesFit(null) === null && A.agruparSeriesFit([{ tipo: 0, durMs: 1000 }]) === null, 'sin series activas → null');
+ok(A.actividadesDeFit(A.parsearActividadFit(buf(ensamblar(p4))), 'x.fit', fechaLocal)[0].series === null, 'una carrera no trae series');
+
 console.log('actividad: ' + n + ' pruebas OK');
