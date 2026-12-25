@@ -946,6 +946,7 @@
     <div id="mnVacio"></div>
     <div id="mnRacha" class="card"></div>
     <div id="mnPilares"></div>
+    <div id="mnPasos" class="card"></div>
     <div class="card">
       <div class="mnHead"><h3 style="margin:0">Sueño</h3><span id="mnChipSueno"></span></div>
       <div id="mnSueno"></div>
@@ -5297,6 +5298,49 @@ function saltosAnalizar(lista, hoy) {
 }
 // ===== FIN SALTOS PURO =====
 
+// ===== INICIO PASOS PURO =====
+// Pasos mínimos para el objetivo de peso (Hugo, 25-dic: "estimar la cantidad mínima de pasos para bajar de peso").
+// Dato único: nutricion_pasos_diarios {fecha: pasos}. Para los pasos de más se usa el costo NETO de caminar (≈0,5 kcal por kg y por km,
+// unos 1.250 pasos): lo que se suma por encima del gasto en reposo. Nutrición cuenta 0,0007 (bruto, reemplaza al factor de actividad)
+// y por eso es más generosa al sumar pasos; para un mínimo conviene el neto, que da más pasos.
+// Con lo que comiste y gastaste de verdad (balance = gasto − consumo, de nutricion_resumen_diario) se ve cuánto déficit
+// falta y cuántos pasos más cuesta cerrarlo. Es una estimación: la regla de 7.700 kcal por kg sobreestima y el cuerpo compensa.
+const PASOS_KCAL_POR_KG = 0.0004;
+const PASOS_MIN_CONSUMO = 800;   // un día con menos kcal cargadas se toma como "no cargué la comida" y no cuenta
+const PASOS_MIN_DIAS = 4;        // de los 7 días anteriores a hoy
+function pasosDeficitObjetivo(objetivo) {
+  const r = objetivo && Number(objetivo.ritmoSemanal);
+  return r > 0 ? Math.round(r * 7700 / 7) : null;
+}
+function pasosMinimos(resumen, pasosDiarios, deficitObjetivo, pesoKg, hoy) {
+  const sumar = (iso, n) => { const d = new Date(iso + 'T00:00:00'); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+  if (!(deficitObjetivo > 0)) return { estado: 'sinObjetivo' };
+  if (!(pesoKg > 0)) return { estado: 'sinPeso' };
+  resumen = resumen && !Array.isArray(resumen) ? resumen : {};
+  pasosDiarios = pasosDiarios && typeof pasosDiarios === 'object' ? pasosDiarios : {};
+  const dias = [];
+  for (let i = 1; i <= 7; i++) {
+    const f = sumar(hoy, -i), r = resumen[f];
+    if (r && Number.isFinite(r.balance) && Number.isFinite(r.consumido) && r.consumido >= PASOS_MIN_CONSUMO) {
+      const p = Number(pasosDiarios[f]);
+      dias.push({ fecha: f, balance: r.balance, pasos: Number.isFinite(p) && p > 0 ? p : 0, conPasos: Number.isFinite(p) && p > 0 });
+    }
+  }
+  if (dias.length < PASOS_MIN_DIAS) return { estado: 'pocos', nDias: dias.length, hacen: PASOS_MIN_DIAS };
+  const prom = (k) => dias.reduce((a, d) => a + d[k], 0) / dias.length;
+  const balanceProm = prom('balance'), pasosProm = prom('pasos');
+  const kcalPorPaso = pesoKg * PASOS_KCAL_POR_KG;
+  const falta = deficitObjetivo - balanceProm;           // kcal por día que todavía faltan para el déficit buscado
+  const extra = falta / kcalPorPaso;                     // pasos de más (negativo: sobran)
+  const minimo = Math.max(0, Math.round((pasosProm + extra) / 100) * 100);
+  return {
+    estado: 'ok', nDias: dias.length, diasConPasos: dias.filter((d) => d.conPasos).length,
+    balanceProm: Math.round(balanceProm), pasosProm: Math.round(pasosProm), deficitObjetivo,
+    falta: Math.round(falta), extra: Math.round(extra), minimo, kcalPorPaso,
+    cumple: falta <= 0, alto: minimo > 20000,
+  };
+}
+// ===== FIN PASOS PURO =====
 // ===== INICIO LOGROS PURO =====
 // Logros (Hugo, 19-dic: "no solo valorar la eficacia sino también la eficiencia"). Eficacia = lograr lo que te propusiste (cumplir);
 // eficiencia = lograrlo con menos costo fisiológico (más ritmo o potencia por latido, menos desacople, intensidad bien repartida).
@@ -8102,6 +8146,55 @@ function mnDetalleFuerza(inicioSemana) {
   if (!sem || !(sem.series > 0)) return '';
   return '<p class="hint">' + sem.series + ' series' + (sem.reps ? ' · ' + fmtN(sem.reps) + ' repeticiones' : '') + (sem.volumenKg ? ' · ' + fmtN(sem.volumenKg) + ' kg movidos' : '') + ' (de la app Fuerza)</p>';
 }
+
+const LS_PASOS = 'nutricion_pasos_diarios'; // {fecha: pasos}: el mismo dato que carga Nutrición
+function renderPasos() {
+  const cont = document.getElementById('mnPasos');
+  try {
+    const hoy = hoyISO(), pasos = leerJsonLS(LS_PASOS, {});
+    const perfil = leerPerfil(), objetivo = leerJsonLS('nutricion_objetivo_peso', null);
+    const r = pasosMinimos(leerNutricionResumen(), pasos, pasosDeficitObjetivo(objetivo), perfil.pesoKg, hoy);
+    let h = '<div class="mnHead"><h3 style="margin:0">Pasos</h3><span class="mnChip mn-sin">informativo</span></div>';
+    if (r.estado === 'sinObjetivo') h += '<p class="hint">Para calcular tus pasos mínimos, elegí un objetivo de peso y un ritmo semanal en Nutrición.</p>';
+    else if (r.estado === 'sinPeso') h += '<p class="hint">Falta tu peso: cargalo en Perfil (Datos).</p>';
+    else if (r.estado === 'pocos') h += '<p class="hint">Hacen falta al menos ' + r.hacen + ' de los últimos 7 días con la comida cargada en Nutrición (hay ' + r.nDias + '). Hoy no se cuenta hasta que termine.</p>';
+    else {
+      h += '<div class="mnBig">' + fmtN(r.minimo) + ' <small>pasos por día como mínimo</small></div>' +
+        '<p class="hint" style="margin-top:4px">' + (r.cumple
+          ? 'Con lo que venís comiendo y gastando ya alcanzás tu déficit de ' + r.deficitObjetivo + ' kcal por día (promedio de ' + r.nDias + ' días: ' + r.balanceProm + ' kcal). Ese número es lo mínimo para sostenerlo.'
+          : 'Te faltan ' + r.falta + ' kcal por día para tu déficit de ' + r.deficitObjetivo + ' kcal: son unos ' + fmtN(r.extra) + ' pasos más que los ' + fmtN(r.pasosProm) + ' que venís haciendo (' + r.nDias + ' días).') + '</p>';
+      if (r.alto) h += '<p class="hint" style="color:#d9705a">Es mucho para caminar: conviene bajar un poco lo que comés o elegir un ritmo semanal más suave en Nutrición.</p>';
+      if (r.diasConPasos < r.nDias) h += '<p class="hint">Solo ' + r.diasConPasos + ' de ' + r.nDias + ' días tienen pasos cargados: los que faltan cuentan como cero y el mínimo sale más alto.</p>';
+      h += '<p class="hint">Estimación: cada paso de más suma ' + fmtN(r.kcalPorPaso, 3) + ' kcal netas (Nutrición cuenta más por paso, así que acá el mínimo sale más alto y más prudente) y la regla de 7.700 kcal por kg sobreestima. Mirá tu peso a las 3 o 4 semanas y ajustá.</p>';
+    }
+    const dias = []; for (let i = 0; i < 7; i++) dias.push(sumarDiasISO(hoy, -i));
+    h += '<div class="mnSnForm"><label>Anotar pasos del día</label>' +
+      '<select id="psDia">' + dias.map((d) => '<option value="' + d + '">' + esc(fechaCorta(d)) + (d === hoy ? ' (hoy)' : '') + '</option>').join('') + '</select>' +
+      '<div class="mnSnHM"><input id="psPasos" type="number" inputmode="numeric" min="0" max="100000" placeholder="pasos"></div>' +
+      '<button type="button" class="primary" id="psGuardar">Guardar pasos</button></div>';
+    const conDato = dias.filter((d) => pasos[d] > 0);
+    if (conDato.length) h += '<ul class="mnSnLista">' + conDato.map((d) => '<li>' + esc(fechaCorta(d)) + ' · ' + fmtN(pasos[d]) + ' pasos</li>').join('') + '</ul>';
+    h += '<p class="hint">Es el mismo dato que Nutrición: lo que cargues acá aparece allá y al revés.</p>';
+    cont.innerHTML = h;
+    const sel = document.getElementById('psDia'), inp = document.getElementById('psPasos');
+    const mostrar = () => { inp.value = pasos[sel.value] > 0 ? pasos[sel.value] : ''; };
+    sel.addEventListener('change', mostrar); mostrar();
+    document.getElementById('psGuardar').addEventListener('click', () => {
+      const v = Math.round(Number(inp.value));
+      if (!Number.isFinite(v) || v < 0 || v > 100000) { toast('Pasos entre 0 y 100.000.'); return; }
+      try {
+        const todos = leerJsonLS(LS_PASOS, {}); // se lee entero y se toca solo ese día
+        if (v > 0) todos[sel.value] = v; else delete todos[sel.value];
+        localStorage.setItem(LS_PASOS, JSON.stringify(todos));
+      } catch (e) { toast('No se pudo guardar (¿almacenamiento lleno?): ' + e.message); return; }
+      toast('Pasos guardados.'); renderPasos();
+    });
+  } catch (e) {
+    cont.innerHTML = '<p class="hint">No pude armar Pasos: ' + esc(e && e.message ? e.message : e) + '</p>';
+    console.error(e);
+  }
+}
+
 function renderMinimos() {
   try { renderMinimosInterno(); }
   catch (e) { mnAvisar('No pude armar Mínimos: ' + (e && e.message ? e.message : e)); }
@@ -8155,6 +8248,7 @@ function renderMinimosInterno() {
   h += '<div class="card"><div class="mnHead"><h3 style="margin:0">Calorías</h3><span class="mnChip mn-sin">solo informativo</span></div><p style="color:var(--text)">' + calTxt + '</p>' +
     '<p class="hint">' + c.dias + ' día(s) contados' + (r.enCurso ? ' (hoy no se cuenta hasta que termine)' : '') + '. Sale de Nutrición.</p></div>';
   document.getElementById('mnPilares').innerHTML = h;
+  renderPasos();
 
   // Sueño: 7 casilleros, uno por día de la semana
   document.getElementById('mnChipSueno').innerHTML = mnChip(r.sueno.estado);
